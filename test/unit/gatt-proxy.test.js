@@ -186,6 +186,26 @@ describe('GATT proxy', () => {
             expect(peripheral.ch.listenerCount('data')).to.equal(0);
         });
 
+        it('a characteristic without CCCD fails a normal subscribe, then works passively', async () => {
+            const { connectionId } = await proxy.connect(OWNER, { address: ADDRESS });
+            peripheral.ch.subscribeAsync = () => {
+                setImmediate(() =>
+                    peripheral.gatt.emit('attError', ADDRESS, { requestOpcode: 0x08, handle: 0x0f, code: 0x0a }),
+                );
+                return new Promise(() => {}); // noble never answers
+            };
+            let error;
+            try {
+                await proxy.subscribe(OWNER, { connectionId, characteristic: 'fff1' });
+            } catch (e) {
+                error = e;
+            }
+            expect(error?.message).to.equal('ATT error 0x0a (attribute not found) on fff1');
+            await proxy.subscribe(OWNER, { connectionId, characteristic: 'fff1', passive: true });
+            peripheral.ch.emit('data', Buffer.from('01', 'hex'), true);
+            expect(sent.filter(s => s.command === 'gattNotify')).to.have.length(1);
+        });
+
         it('a normal subscribe writes the CCCD', async () => {
             const { connectionId } = await proxy.connect(OWNER, { address: ADDRESS });
             await proxy.subscribe(OWNER, { connectionId, characteristic: 'fff1' });

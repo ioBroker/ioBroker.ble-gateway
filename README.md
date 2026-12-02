@@ -122,7 +122,9 @@ UUIDs may be short (`fff1`) or long. Every command answers `{ ok: true, … }` o
   writes). Gateways before 0.2.0 do not report `mtu`.
 - `service` is only needed when a characteristic UUID exists in several services.
 - `passive: true` only listens to the notifications of the characteristic,
-  without writing its CCCD — for devices that notify without one.
+  without writing its CCCD — for devices that notify without one. A normal
+  `gattSubscribe` on such a characteristic fails with
+  `ATT error 0x0a (attribute not found)`, so a client can retry with `passive`.
 - `gattDescriptors` lists the descriptor UUIDs of a characteristic (e.g.
   `["2902", "2901"]`); `descriptor` may be short or long.
 - An error response of the device (e.g. *write not permitted*) fails the command

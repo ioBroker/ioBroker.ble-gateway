@@ -83,6 +83,19 @@ describe('noble HCI patch', () => {
         expect(acl.sent[1]).to.equal('0a1000');
     });
 
+    it('reports a characteristic without CCCD when notifications are enabled', () => {
+        const { gatt, acl, attErrors, respond } = makeGatt(256);
+        let notified = false;
+        gatt.on('notify', () => (notified = true));
+        gatt.notify('fff0', 'fff1', true);
+        gatt.read('fff0', 'fff1');
+        expect(acl.sent).to.deep.equal(['080f0011000229']); // find the CCCD in 0x000f…0x0011
+        respond('01080f000a'); // attribute not found
+        expect(attErrors).to.deep.equal([{ requestOpcode: 0x08, handle: 0x0f, code: 0x0a }]);
+        expect(notified).to.equal(false);
+        expect(acl.sent[1]).to.equal('0a1000');
+    });
+
     it('reports a rejected write and does not report it as written', () => {
         const { gatt, attErrors, respond } = makeGatt(256);
         let written = false;

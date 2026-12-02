@@ -791,6 +791,10 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         if (filter.macs) {
             filter.macs = filter.macs.map(m => m.toLowerCase());
         }
+        if (filter.namePrefixes) {
+            // matchesPrefix() compares with the lower-cased local name
+            filter.namePrefixes = filter.namePrefixes.map(p => String(p).toLowerCase());
+        }
         if (isEmptyFilter(filter)) {
             this.log.warn(`Subscription ${subscriberId}::${msg.subscriptionId} has an empty filter — receives ALL devices`);
         }

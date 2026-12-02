@@ -50,8 +50,8 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "npm run test:js && npm run test:package",
-    "test:js": "mocha \"test/unit/**/*.test.js\" --exit",
+    "test": "npm run test:unit && npm run test:package",
+    "test:unit": "mocha \"test/unit/**/*.test.js\" --exit",
     "lint": "eslint -c eslint.config.mjs",
     "build": "tsc -p tsconfig.build.json",
     "update-packages": "npx -y npm-check-updates --upgrade",

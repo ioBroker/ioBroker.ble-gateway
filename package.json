@@ -32,6 +32,9 @@
     "@iobroker/adapter-core": "^3.4.3",
     "@stoprocent/noble": "^2.8.0"
   },
+  "optionalDependencies": {
+    "@stoprocent/bluetooth-hci-socket": "^2.3.0"
+  },
   "devDependencies": {
     "@alcalzone/release-script": "^5.2.1",
     "@alcalzone/release-script-plugin-iobroker": "^5.2.0",

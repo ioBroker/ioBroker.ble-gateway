@@ -4,6 +4,9 @@
 // recent Pi kernels — the attributes are simply absent — so we go through the
 // HCI socket that @stoprocent/bluetooth-hci-socket already exposes (it ships
 // with @stoprocent/noble, which the adapter depends on).
+// It is an optional dependency of noble (native); without it the controller
+// list is simply empty.
+// @repochecker: optional dependency "@stoprocent/bluetooth-hci-socket"
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.readHciInfos = readHciInfos;
 const HCI_COMMAND_PKT = 0x01;

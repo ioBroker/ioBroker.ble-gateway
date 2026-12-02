@@ -67,19 +67,6 @@
         "pl": "Wersja początkowa - pasywna bramka reklamowa z subskrypcją/rezygnacją z subskrypcji opartej na wiadomościach.\nSerwer proxy GATT: inne adaptery mogą łączyć się, czytać, zapisywać i odbierać powiadomienia za pośrednictwem bramy.\nNaprawiono: czasami nie znaleziono skonfigurowanego kontrolera MAC (gniazda HCI były zamknięte dwukrotnie), a jednocześnie subskrybenci mogli dwukrotnie rozpocząć skanowanie.\nBramka sama się regeneruje, gdy kontroler przestanie wyświetlać reklamy lub skanowanie przestaje wyświetlać reklamy.\nPakiety noszą flagę `connectable`, a filtr `serviceUuids` pasuje również do UUID danych usług (potrzebnych adapterowi ble).\nZastąpił kontekst projektu telegramu w instrukcjach Copilot i naprawiono sprawdzenie duplikatu przepływu pracy szablonu Copilot (#51)",
         "uk": "Початкова версія — пасивний рекламний шлюз з підпискою/відпискою на основі повідомлень.\nПроксі GATT: інші адаптери можуть підключати, читати, писати та отримувати сповіщення через шлюз.\nВиправлено: налаштований контролер MAC іноді не знаходився (розетки HCI були закриті двічі), а одночасні абоненти могли запустити сканування двічі.\nШлюз відновлюється самостійно, коли контролер падає або сканування припиняє доставляти рекламу.\nПакети мають прапор `connectable`, а фільтр `serviceUuids` також відповідає UUID службових даних (необхідні адаптеру ble).\nЗамінено контекст телеграм-проекту в інструкціях Copilot та виправлено перевірку дублікатів робочого процесу шаблону Copilot (#51)",
         "zh-cn": "初始版本 — 具有基于消息的订阅/取消订阅的被动广告网关。\nGATT 代理：其他适配器可以通过网关连接、读取、写入和接收通知。\n修复：有时找不到配置的控制器 MAC（HCI 套接字关闭了两次），并发订阅者可能会开始两次扫描。\n当控制器关闭或扫描停止传送广告时，网关会自行恢复。\n数据包带有 `connectable` 标志，而且 `serviceUuids` 过滤器还会匹配服务数据 UUID（ble 适配器需要）。\n替换了 Copilot 指令中的电报项目上下文，并修复了 Copilot 模板工作流程的重复问题检查 (#51)"
-      },
-      "0.0.1": {
-        "en": "initial release",
-        "de": "Erstveröffentlichung",
-        "ru": "первый релиз",
-        "pt": "lançamento inicial",
-        "nl": "eerste release",
-        "fr": "première version",
-        "it": "rilascio iniziale",
-        "es": "lanzamiento inicial",
-        "pl": "pierwsze wydanie",
-        "uk": "первый релиз",
-        "zh-cn": "初始版本"
       }
     },
     "titleLang": {

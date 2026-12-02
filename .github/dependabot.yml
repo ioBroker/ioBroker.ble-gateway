@@ -12,6 +12,10 @@ updates:
     cooldown:
       default-days: 7
     versioning-strategy: "increase"
+    ignore:
+      # @types/node must match the oldest supported Node.js version
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "github-actions"
     directory: "/"

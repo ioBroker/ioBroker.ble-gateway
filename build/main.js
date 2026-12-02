@@ -303,15 +303,11 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             throw new Error(`Cannot switch to hci${hciId} in-process — please restart the adapter to apply the change.`);
         }
         if (!this.noble) {
-            process.env.NOBLE_HCI_DEVICE_ID = String(hciId);
             const nobleModule = require('@stoprocent/noble');
             this.patchNoble();
-            try {
-                this.noble = nobleModule.withBindings('hci', { deviceId: hciId });
-            }
-            catch {
-                this.noble = nobleModule.withBindings ? nobleModule.withBindings('hci') : nobleModule;
-            }
+            // `deviceId` reaches noble's HCI layer directly; the NOBLE_HCI_DEVICE_ID
+            // environment variable is only its fallback (and would not suit compact mode).
+            this.noble = nobleModule.withBindings('hci', { deviceId: hciId });
             this.currentHci = hciId;
             void (0, used_resources_1.claimBluetoothController)(this, hciId);
             this.noble.on?.('stateChange', (state) => this.handlePowerState(state));

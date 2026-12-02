@@ -1,0 +1,193 @@
+"use strict";
+// Fixes in the GATT client of noble's Raw HCI binding
+// (@stoprocent/noble lib/hci-socket/gatt.js) that the GATT proxy relies on.
+//
+// 1. MTU: noble stores the MTU the device announces as the ATT MTU of the
+//    link. The ATT MTU is the smaller of both sides (Core Spec Vol 3 Part F
+//    3.4.2.2). With a device announcing more than noble requested, noble sent
+//    single writes larger than the link allows and ended long reads too early
+//    (it treats a response shorter than the MTU as the last part).
+// 2. ATT errors: noble ignores an error response to a write (callers only see
+//    a timeout), and it swallows "Invalid PDU" errors without completing the
+//    request, which stalls every later request on that link. Every error
+//    response to a request now completes it and is emitted as `attError`.
+// 3. Long writes: after an error response to a prepared write, noble sent the
+//    remaining parts and executed the write, which commits partial data. The
+//    rest of that long write is dropped now and the prepared writes are
+//    cancelled.
+//
+// The patch touches private prototypes of noble. It checks them first and
+// leaves noble alone if they changed; the proxy then works as before (errors
+// show up as timeouts).
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.ATT_MAX_MTU = exports.ATT_DEFAULT_MTU = void 0;
+exports.attErrorText = attErrorText;
+exports.applyNobleHciPatch = applyNobleHciPatch;
+exports.getHciGatt = getHciGatt;
+const ATT_CID = 0x0004;
+const ATT_OP_ERROR = 0x01;
+const ATT_OP_MTU_RESP = 0x03;
+const ATT_ECODE_AUTHENTICATION = 0x05;
+const ATT_ECODE_AUTHORIZATION = 0x08;
+const ATT_ECODE_INSUFF_ENC = 0x0f;
+/** Smallest ATT MTU of every BLE link. */
+exports.ATT_DEFAULT_MTU = 23;
+/** Largest ATT MTU (an attribute value has at most 512 bytes). */
+exports.ATT_MAX_MTU = 517;
+const PATCHED = Symbol.for('iobroker.ble-gateway.noble-hci-patch');
+const ATT_ERROR_NAMES = {
+    0x01: 'invalid handle',
+    0x02: 'read not permitted',
+    0x03: 'write not permitted',
+    0x04: 'invalid PDU',
+    0x05: 'insufficient authentication',
+    0x06: 'request not supported',
+    0x07: 'invalid offset',
+    0x08: 'insufficient authorization',
+    0x09: 'prepare queue full',
+    0x0a: 'attribute not found',
+    0x0b: 'attribute not long',
+    0x0c: 'insufficient encryption key size',
+    0x0d: 'invalid attribute value length',
+    0x0e: 'unlikely error',
+    0x0f: 'insufficient encryption',
+    0x10: 'unsupported group type',
+    0x11: 'insufficient resources',
+};
+/** Text of an ATT error, e.g. "ATT error 0x0d (invalid attribute value length)". */
+function attErrorText(code) {
+    const name = ATT_ERROR_NAMES[code] || (code >= 0x80 ? 'application error' : 'unknown');
+    return `ATT error 0x${code.toString(16).padStart(2, '0')} (${name})`;
+}
+/** Start the next queued commands, the way noble does after a response. */
+function startQueued(gatt) {
+    gatt._currentCommand = null;
+    while (gatt._commandQueue.length) {
+        const cmd = gatt._commandQueue.shift();
+        gatt._currentCommand = cmd;
+        gatt.writeAtt(cmd.buffer);
+        if (cmd.callback) {
+            return;
+        }
+        cmd.writeCallback?.();
+        gatt._currentCommand = null;
+    }
+}
+/**
+ * Patch the prototype of noble's HCI `Gatt` (see the header). Idempotent.
+ *
+ * @param gattPrototype `require('@stoprocent/noble/lib/hci-socket/gatt.js').prototype`
+ * @returns false if noble's internals differ from what the patch expects (nothing was changed)
+ */
+function applyNobleHciPatch(gattPrototype) {
+    if (!gattPrototype || (typeof gattPrototype !== 'object' && typeof gattPrototype !== 'function')) {
+        return false;
+    }
+    const proto = gattPrototype;
+    if (proto[PATCHED]) {
+        return true;
+    }
+    const required = [
+        'exchangeMtu',
+        'mtuRequest',
+        '_queueCommand',
+        'longWrite',
+        'onAclStreamData',
+        'executeWriteRequest',
+        'writeAtt',
+        'emit',
+    ];
+    if (required.some(name => typeof proto[name] !== 'function')) {
+        return false;
+    }
+    // Commands of one long write → its state. Buffers are unique per command.
+    const longWrites = new WeakMap();
+    // Commands the patch queues itself: their errors are nobody's business.
+    const internal = new WeakSet();
+    const originalLongWrite = proto.longWrite;
+    const originalOnAclStreamData = proto.onAclStreamData;
+    proto.exchangeMtu = function () {
+        this._queueCommand(this.mtuRequest(this._desired_mtu), (data) => {
+            if (data[0] === ATT_OP_MTU_RESP && data.length >= 3) {
+                const peerMtu = data.readUInt16LE(1);
+                this._mtu = Math.max(exports.ATT_DEFAULT_MTU, Math.min(this._desired_mtu, peerMtu));
+            }
+            // An error response (no MTU exchange support) keeps the default MTU.
+            this.emit('mtu', this._address, this._mtu);
+        });
+    };
+    proto.longWrite = function (serviceUuid, characteristicUuid, data, withoutResponse) {
+        const before = new Set(this._commandQueue.map(c => c.buffer));
+        if (this._currentCommand) {
+            before.add(this._currentCommand.buffer);
+        }
+        originalLongWrite.call(this, serviceUuid, characteristicUuid, data, withoutResponse);
+        const state = {
+            handle: this._characteristics?.[serviceUuid]?.[characteristicUuid]?.valueHandle,
+            failed: false,
+        };
+        for (const cmd of [this._currentCommand, ...this._commandQueue]) {
+            if (cmd && !before.has(cmd.buffer)) {
+                longWrites.set(cmd.buffer, state);
+            }
+        }
+    };
+    proto.onAclStreamData = function (cid, data) {
+        const cmd = this._currentCommand;
+        if (cid !== ATT_CID ||
+            !cmd ||
+            !cmd.callback ||
+            !Buffer.isBuffer(data) ||
+            data.length < 5 ||
+            data[0] !== ATT_OP_ERROR ||
+            data[1] !== cmd.buffer[0]) {
+            originalOnAclStreamData.call(this, cid, data);
+            return;
+        }
+        const code = data[4];
+        if ((code === ATT_ECODE_AUTHENTICATION || code === ATT_ECODE_AUTHORIZATION || code === ATT_ECODE_INSUFF_ENC) &&
+            this._security !== 'medium') {
+            // noble encrypts the link and sends the request again
+            originalOnAclStreamData.call(this, cid, data);
+            return;
+        }
+        const state = longWrites.get(cmd.buffer);
+        if (state && !state.failed) {
+            state.failed = true;
+            // Drop the rest of this long write and cancel what the device prepared.
+            for (let i = this._commandQueue.length - 1; i >= 0; i--) {
+                if (longWrites.get(this._commandQueue[i].buffer) === state) {
+                    this._commandQueue.splice(i, 1);
+                }
+            }
+            if (state.handle !== undefined) {
+                const cancel = this.executeWriteRequest(state.handle, true);
+                internal.add(cancel);
+                this._commandQueue.unshift({ buffer: cancel, callback: () => undefined, writeCallback: null });
+            }
+        }
+        if (!internal.has(cmd.buffer)) {
+            const info = { requestOpcode: data[1], handle: data.readUInt16LE(2), code };
+            this.emit('attError', this._address, info);
+        }
+        // Complete the request like noble does for other responses - noble
+        // itself never completes it for "Invalid PDU", which stalls the link.
+        try {
+            cmd.callback(data);
+        }
+        finally {
+            startQueued(this);
+        }
+    };
+    Object.defineProperty(proto, PATCHED, { value: true });
+    return true;
+}
+/**
+ * The HCI `Gatt` instance of a connected noble peripheral, or undefined (other
+ * binding, not connected, noble internals changed).
+ */
+function getHciGatt(peripheral) {
+    const gatt = peripheral?._noble?._bindings?._gatts?.[peripheral?.id];
+    return gatt && typeof gatt.on === 'function' && typeof gatt.removeListener === 'function' ? gatt : undefined;
+}
+//# sourceMappingURL=noble-hci-patch.js.map

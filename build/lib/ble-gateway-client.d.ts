@@ -35,6 +35,17 @@ export interface BleGattConnectOptions {
     discoverTimeoutMs?: number;
     /** How long the link may take to come up (default 15000 ms). */
     connectTimeoutMs?: number;
+    /**
+     * ATT MTU to request (23…517). The gateway's default is 256. The link gets the
+     * smaller of this and the device's MTU, see `BleGattConnection.mtu`.
+     */
+    mtu?: number;
+}
+export interface BleGattSubscribeOptions {
+    /** Service UUID — only needed when the characteristic UUID exists in several services. */
+    service?: string;
+    /** Only listen, without writing the CCCD (devices that notify without one). */
+    passive?: boolean;
 }
 interface AdapterLike {
     log: {
@@ -60,20 +71,34 @@ export declare class BleGattConnection {
     readonly id: string;
     readonly address: string;
     readonly characteristics: BleGattCharacteristic[];
+    /**
+     * Negotiated ATT MTU of the link. A write without response carries at most
+     * `mtu - 3` bytes. 23 if the gateway is older than 0.2.0 and did not report it.
+     */
+    readonly mtu: number;
     private readonly client;
     private readonly notifyHandlers;
     private readonly disconnectHandlers;
     private closed;
-    constructor(client: BleGatewayClient, id: string, address: string, characteristics: BleGattCharacteristic[]);
+    constructor(client: BleGatewayClient, id: string, address: string, characteristics: BleGattCharacteristic[], mtu?: number);
     isOpen(): boolean;
     /** Find a characteristic by UUID (short or long form). */
     findCharacteristic(uuid: string): BleGattCharacteristic | undefined;
-    /** Enable notifications; `onData` receives every notified value. */
-    subscribe(characteristic: string, onData: (data: Buffer) => void, service?: string): Promise<void>;
+    /**
+     * Enable notifications; `onData` receives every notified value. The third
+     * argument is the service UUID or `{ service, passive }`.
+     */
+    subscribe(characteristic: string, onData: (data: Buffer) => void, options?: string | BleGattSubscribeOptions): Promise<void>;
     unsubscribe(characteristic: string, service?: string): Promise<void>;
     /** Write a value. `withoutResponse` = write command instead of write request. */
     write(characteristic: string, data: Buffer, withoutResponse?: boolean, service?: string): Promise<void>;
     read(characteristic: string, service?: string): Promise<Buffer>;
+    /** UUIDs of the descriptors of a characteristic (gateway ≥ 0.2.0). */
+    descriptors(characteristic: string, service?: string): Promise<string[]>;
+    /** Read a descriptor, e.g. "2901" (gateway ≥ 0.2.0). */
+    readDescriptor(characteristic: string, descriptor: string, service?: string): Promise<Buffer>;
+    /** Write a descriptor (gateway ≥ 0.2.0). */
+    writeDescriptor(characteristic: string, descriptor: string, data: Buffer, service?: string): Promise<void>;
     /** Close the link. Safe to call twice or after the link dropped. */
     disconnect(): Promise<void>;
     /** Called when the link drops without disconnect() (device gone, gateway restarted, ...). */

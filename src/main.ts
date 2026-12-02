@@ -7,7 +7,10 @@ import type {
     ControllerInfo,
     GattCharPayload,
     GattConnectPayload,
+    GattDescriptorPayload,
+    GattDescriptorWritePayload,
     GattDisconnectPayload,
+    GattSubscribePayload,
     GattWritePayload,
     SubscribePayload,
     Subscription,
@@ -16,6 +19,7 @@ import type {
 import { BleScanner, type Advertisement } from './lib/scanner';
 import { readHciInfos } from './lib/hci-info';
 import { GattProxy } from './lib/gatt-proxy';
+import { applyNobleHciPatch } from './lib/noble-hci-patch';
 import { normalizeUuid } from './lib/uuid';
 import { bluetoothControllerUsers, claimBluetoothController, usedBySuffix } from './lib/used-resources';
 
@@ -44,6 +48,9 @@ const GATT_COMMANDS = new Set([
     'gattUnsubscribe',
     'gattWrite',
     'gattRead',
+    'gattDescriptors',
+    'gattReadDescriptor',
+    'gattWriteDescriptor',
     'gattDisconnect',
 ]);
 
@@ -346,6 +353,7 @@ class BleGatewayAdapter extends Adapter {
         if (!this.noble) {
             process.env.NOBLE_HCI_DEVICE_ID = String(hciId);
             const nobleModule = require('@stoprocent/noble');
+            this.patchNoble();
             try {
                 this.noble = nobleModule.withBindings('hci', { deviceId: hciId });
             } catch {
@@ -822,7 +830,7 @@ class BleGatewayAdapter extends Adapter {
                     break;
                 }
                 case 'gattSubscribe':
-                    await this.gatt.subscribe(owner, msg as unknown as GattCharPayload);
+                    await this.gatt.subscribe(owner, msg as unknown as GattSubscribePayload);
                     break;
                 case 'gattUnsubscribe':
                     await this.gatt.unsubscribe(owner, msg as unknown as GattCharPayload);
@@ -832,6 +840,21 @@ class BleGatewayAdapter extends Adapter {
                     break;
                 case 'gattRead':
                     result = { ok: true, data: await this.gatt.read(owner, msg as unknown as GattCharPayload) };
+                    break;
+                case 'gattDescriptors':
+                    result = {
+                        ok: true,
+                        descriptors: await this.gatt.descriptors(owner, msg as unknown as GattCharPayload),
+                    };
+                    break;
+                case 'gattReadDescriptor':
+                    result = {
+                        ok: true,
+                        data: await this.gatt.readDescriptor(owner, msg as unknown as GattDescriptorPayload),
+                    };
+                    break;
+                case 'gattWriteDescriptor':
+                    await this.gatt.writeDescriptor(owner, msg as unknown as GattDescriptorWritePayload);
                     break;
                 case 'gattDisconnect':
                     await this.gatt.disconnect(owner, (msg as unknown as GattDisconnectPayload).connectionId);
@@ -844,6 +867,21 @@ class BleGatewayAdapter extends Adapter {
             // Offline devices are normal for clients — they decide what to log.
             this.log.debug(`${obj.command} from ${owner} failed: ${message}`);
             reply({ error: message });
+        }
+    }
+
+    // MTU and ATT error fixes in noble's HCI GATT client (see noble-hci-patch.ts).
+    private patchNoble(): void {
+        try {
+            const gattModule = require('@stoprocent/noble/lib/hci-socket/gatt.js');
+            const gattClass = typeof gattModule === 'function' ? gattModule : gattModule?.Gatt;
+            if (!applyNobleHciPatch(gattClass?.prototype)) {
+                this.log.warn(
+                    'Unknown noble version: the negotiated MTU may be too large and GATT errors show up as timeouts',
+                );
+            }
+        } catch (e) {
+            this.log.warn(`Cannot patch noble's GATT client: ${(e as Error).message}`);
         }
     }
 

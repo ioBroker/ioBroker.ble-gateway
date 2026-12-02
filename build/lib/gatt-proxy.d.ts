@@ -1,3 +1,4 @@
+import type { AdapterTimers } from './timers';
 import type { GattCharPayload, GattConnectPayload, GattConnectResult, GattConnectionInfo, GattDescriptorPayload, GattDescriptorWritePayload, GattSubscribePayload, GattWritePayload } from '../types';
 interface MinimalLogger {
     info(msg: string): void;
@@ -8,6 +9,8 @@ interface MinimalLogger {
 /** What the proxy needs from the gateway. */
 export interface GattProxyHost {
     log: MinimalLogger;
+    /** Timers of the adapter (js-controller clears them when it stops). */
+    timers: AdapterTimers;
     /** Resolve the noble peripheral for a MAC: from the cache, or by scanning for it. */
     findPeripheral(address: string, timeoutMs: number): Promise<any>;
     /** Pause / resume the advertisement scan (nestable). */
@@ -57,6 +60,7 @@ export declare class GattProxy {
     /** Close every connection of an instance (it died or unsubscribed everything). */
     dropOwner(owner: string): Promise<number>;
     disconnectAll(): Promise<void>;
+    private withTimeout;
     private holdScan;
     private releaseScanNow;
     private releaseScanSoon;

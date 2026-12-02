@@ -36,10 +36,10 @@ function readSysFile(path) {
         return '';
     }
 }
-async function readHciAdapters() {
+async function readHciAdapters(timers) {
     // Primary: HCI ioctl (works regardless of sysfs attribute availability).
     try {
-        const infos = await (0, hci_info_1.readHciInfos)();
+        const infos = await (0, hci_info_1.readHciInfos)(timers);
         if (infos.length) {
             return infos.map(i => ({ id: i.devId, address: i.address.toUpperCase() })).sort((a, b) => a.id - b.id);
         }
@@ -72,20 +72,20 @@ async function readHciAdapters() {
 }
 // Resolve a configured value (MAC string or numeric index) to the current hciX id.
 // Returns -1 if a MAC was given but no controller currently exposes it.
-async function resolveHciId(value) {
+async function resolveHciId(timers, value) {
     if (typeof value === 'string' && MAC_RE.test(value.trim())) {
         const wanted = value.trim().toUpperCase();
         // The HCI probe can come back empty on a transient failure (no
         // Command Complete within the timeout); the sysfs fallback then has no
         // MACs on recent kernels. Probe once more before giving up.
         for (let attempt = 0; attempt < 2; attempt++) {
-            const adapters = await readHciAdapters();
+            const adapters = await readHciAdapters(timers);
             const match = adapters.find(a => a.address === wanted);
             if (match) {
                 return match.id;
             }
             if (attempt === 0) {
-                await new Promise(r => setTimeout(r, 300));
+                await timers.delay(300);
             }
         }
         return -1;
@@ -93,13 +93,13 @@ async function resolveHciId(value) {
     const n = parseInt(value, 10);
     return Number.isFinite(n) && n >= 0 ? n : 0;
 }
-async function listHciAdapters() {
+async function listHciAdapters(timers) {
     // Primary: query each controller via raw HCI commands (Read_BD_ADDR /
     // Read_Local_Name). Recent Pi kernels no longer expose those attributes in
     // sysfs, so this is the only reliable source for both name and MAC.
     const out = [];
     try {
-        const infos = await (0, hci_info_1.readHciInfos)();
+        const infos = await (0, hci_info_1.readHciInfos)(timers);
         for (const info of infos) {
             const parts = [];
             if (info.name) {
@@ -151,7 +151,6 @@ async function listHciAdapters() {
     }
     return out;
 }
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 function parsePrefixes(raw) {
     if (!raw) {
         return [];
@@ -186,7 +185,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     stopping = false;
     // Recovery of a lost controller (see handlePowerState).
     wasPoweredOn = false;
-    powerLossTimer = null;
+    powerLossTimer;
     sawAdvertisement = false;
     scanRestartedAt = 0;
     // key = `${subscriberId}::${subscriptionId}`
@@ -201,7 +200,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     peripherals = new Map();
     // gattConnect calls waiting for a device to advertise, per lowercased MAC.
     discoveries = new Map();
-    pruneTimer = null;
+    pruneTimer;
     scanSilenceWarned = false;
     constructor(options = {}) {
         super({
@@ -220,6 +219,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                 error: m => this.log.error(m),
                 debug: m => this.log.debug(m),
             },
+            timers: this,
             findPeripheral: (address, timeoutMs) => this.findPeripheral(address, timeoutMs),
             suspendScan: () => this.scanner?.suspend() ?? Promise.resolve(),
             resumeScan: () => this.scanner?.resume() ?? Promise.resolve(),
@@ -247,12 +247,12 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     onUnload(cb) {
         this.stopping = true;
         if (this.pruneTimer) {
-            clearInterval(this.pruneTimer);
-            this.pruneTimer = null;
+            this.clearInterval(this.pruneTimer);
+            this.pruneTimer = undefined;
         }
         if (this.powerLossTimer) {
-            clearTimeout(this.powerLossTimer);
-            this.powerLossTimer = null;
+            this.clearTimeout(this.powerLossTimer);
+            this.powerLossTimer = undefined;
         }
         const finish = () => {
             try {
@@ -316,10 +316,10 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                 warn: m => this.log.warn(m),
                 error: m => this.log.error(m),
                 debug: m => this.log.debug(m),
-            });
+            }, this);
             // Forget peripherals not seen for a while (random addresses rotate,
             // so the cache would otherwise grow forever).
-            this.pruneTimer = setInterval(() => {
+            this.pruneTimer = this.setInterval(() => {
                 const limit = Date.now() - 2 * PERIPHERAL_FRESH_MS;
                 for (const [address, entry] of this.peripherals) {
                     if (entry.lastSeen < limit) {
@@ -375,9 +375,9 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         if (this.noble && this.currentHci >= 0 && String(value) === String(this.config.hciDevice)) {
             return this.currentHci;
         }
-        const hci = await resolveHciId(value);
+        const hci = await resolveHciId(this, value);
         if (hci < 0) {
-            const adapters = await readHciAdapters();
+            const adapters = await readHciAdapters(this);
             throw new Error(`Configured controller ${String(value)} not present. ` +
                 `Available: ${adapters.map(a => `hci${a.id}=${a.address || '?'}`).join(', ') || 'none'}`);
         }
@@ -404,7 +404,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             }
             const own = {};
             const done = () => {
-                clearTimeout(own.timer);
+                this.clearTimeout(own.timer);
                 if (own.waiter) {
                     waiters.delete(own.waiter);
                 }
@@ -418,7 +418,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                 done();
                 resolve(peripheral);
             };
-            own.timer = setTimeout(() => {
+            own.timer = this.setTimeout(() => {
                 done();
                 reject(new Error(`${address} not seen within ${timeoutMs} ms`));
             }, timeoutMs);
@@ -508,8 +508,8 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         if (state === 'poweredOn') {
             this.wasPoweredOn = true;
             if (this.powerLossTimer) {
-                clearTimeout(this.powerLossTimer);
-                this.powerLossTimer = null;
+                this.clearTimeout(this.powerLossTimer);
+                this.powerLossTimer = undefined;
                 this.log.info(`Bluetooth controller hci${this.currentHci} is back`);
             }
             return;
@@ -520,8 +520,8 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         this.log.warn(`Bluetooth controller hci${this.currentHci} is ${state} — restarting the adapter ` +
             `if it is not back within ${POWER_LOSS_RESTART_MS / 1000} s`);
         void this.setStateAsync('info.connection', false, true).catch(() => undefined);
-        this.powerLossTimer = setTimeout(() => {
-            this.powerLossTimer = null;
+        this.powerLossTimer = this.setTimeout(() => {
+            this.powerLossTimer = undefined;
             void this.restartForController(`controller hci${this.currentHci} is ${state}`);
         }, POWER_LOSS_RESTART_MS);
     }
@@ -531,7 +531,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         }
         let moved = '';
         try {
-            const hci = await resolveHciId(this.config.hciDevice);
+            const hci = await resolveHciId(this, this.config.hciDevice);
             if (hci >= 0 && hci !== this.currentHci) {
                 moved = ` (${String(this.config.hciDevice)} is now hci${hci})`;
             }
@@ -704,7 +704,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                 await this.handleDiagnosticScan(obj);
                 break;
             case 'listHciAdapters': {
-                let adapters = await listHciAdapters();
+                let adapters = await listHciAdapters(this);
                 if (!adapters.length) {
                     adapters = [
                         { value: 0, label: 'hci0' },
@@ -913,7 +913,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             await this.openController(msg.hciDevice !== undefined && msg.hciDevice !== '' ? msg.hciDevice : this.config.hciDevice);
             await this.ensureScanning();
             this.log.info(`Diagnostic scan on hci${this.currentHci} for ${ms} ms...`);
-            await sleep(ms);
+            await this.delay(ms);
             const list = [...diag.values()]
                 .filter(d => matchesPrefix(d.localName, prefixes))
                 .sort((a, b) => b.rssi - a.rssi);

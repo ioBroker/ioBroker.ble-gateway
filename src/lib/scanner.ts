@@ -14,6 +14,8 @@
 // the scanner brings it back afterwards. If noble stops the scan on its own,
 // or the controller comes back after a power loss, the scanner reconciles too.
 
+import type { AdapterTimers } from './timers';
+
 interface MinimalLogger {
     info(msg: string): void;
     warn(msg: string): void;
@@ -40,6 +42,7 @@ export type AdvertisementHandler = (adv: Advertisement, peripheral: any) => void
 export class BleScanner {
     private readonly noble: any;
     private readonly log: MinimalLogger;
+    private readonly timers: AdapterTimers;
     private scanning = false;
     private wanted = false;
     private suspendCount = 0;
@@ -54,9 +57,10 @@ export class BleScanner {
     private scanStartedAt = 0;
     private lastAdvAt = 0;
 
-    public constructor(noble: any, log: MinimalLogger) {
+    public constructor(noble: any, log: MinimalLogger, timers: AdapterTimers) {
         this.noble = noble;
         this.log = log;
+        this.timers = timers;
         if (typeof noble?.on === 'function') {
             // noble stops the scan by itself before every connect (and on some
             // controller errors) without telling us — bring it back if wanted.
@@ -102,13 +106,13 @@ export class BleScanner {
                     // ignore
                 }
             };
-            const timer = setTimeout(() => {
+            const timer = this.timers.setTimeout(() => {
                 safeRemove();
                 reject(new Error(`Bluetooth adapter not powered on (state=${this.getPowerState()})`));
             }, timeoutMs);
             onState = (s: string): void => {
                 if (s === 'poweredOn') {
-                    clearTimeout(timer);
+                    this.timers.clearTimeout(timer);
                     safeRemove();
                     resolve();
                 }
@@ -116,7 +120,7 @@ export class BleScanner {
             try {
                 this.noble.on('stateChange', onState);
             } catch (e) {
-                clearTimeout(timer);
+                this.timers.clearTimeout(timer);
                 reject(e instanceof Error ? e : new Error(String(e)));
             }
         });

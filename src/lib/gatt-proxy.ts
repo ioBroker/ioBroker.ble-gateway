@@ -13,6 +13,7 @@
 // is toggled around every connect while advertisements flood in; one pause
 // per session plus a short settle time before connecting is much gentler.
 
+import type { AdapterTimers } from './timers';
 import { normalizeUuid } from './uuid';
 import { ATT_DEFAULT_MTU, ATT_MAX_MTU, attErrorText, getHciGatt, type AttErrorInfo } from './noble-hci-patch';
 import type {
@@ -37,6 +38,8 @@ interface MinimalLogger {
 /** What the proxy needs from the gateway. */
 export interface GattProxyHost {
     log: MinimalLogger;
+    /** Timers of the adapter (js-controller clears them when it stops). */
+    timers: AdapterTimers;
     /** Resolve the noble peripheral for a MAC: from the cache, or by scanning for it. */
     findPeripheral(address: string, timeoutMs: number): Promise<any>;
     /** Pause / resume the advertisement scan (nestable). */
@@ -90,31 +93,6 @@ export interface GattScanPauseTiming {
 
 const DEFAULT_SCAN_PAUSE: GattScanPauseTiming = { settleMs: 300, releaseDelayMs: 1500, maxHoldMs: 15000 };
 
-const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
-
-function withTimeout<T>(p: Promise<T>, ms: number, msg: string, onTimeout?: () => void): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-        const t = setTimeout(() => {
-            try {
-                onTimeout?.();
-            } catch {
-                // ignore
-            }
-            reject(new Error(msg));
-        }, ms);
-        p.then(
-            v => {
-                clearTimeout(t);
-                resolve(v);
-            },
-            e => {
-                clearTimeout(t);
-                reject(e instanceof Error ? e : new Error(String(e)));
-            },
-        );
-    });
-}
-
 function clampMs(value: unknown, def: number, max: number): number {
     const n = parseInt(value as string, 10);
     return Number.isFinite(n) && n > 0 ? Math.min(n, max) : def;
@@ -160,7 +138,7 @@ export class GattProxy {
     // Scan pause for the current GATT session.
     private holding = false;
     private holdSince = 0;
-    private releaseTimer: NodeJS.Timeout | null = null;
+    private releaseTimer: ioBroker.Timeout | undefined;
 
     public constructor(host: GattProxyHost, timing: Partial<GattScanPauseTiming> = {}) {
         this.host = host;
@@ -230,7 +208,7 @@ export class GattProxy {
                     () => true,
                     () => true,
                 ),
-                sleep(100).then(() => false),
+                this.host.timers.delay(100).then(() => false),
             ]);
             if (!quick) {
                 this.releaseScanNow();
@@ -271,7 +249,7 @@ export class GattProxy {
             this.host.log.debug(`gatt: ${owner} takes over the open link to ${address}`);
         } else {
             this.host.log.debug(`gatt: ${owner} connecting ${address}${mtu ? ` (MTU ${mtu})` : ''}...`);
-            await withTimeout(
+            await this.withTimeout(
                 // noble requests the MTU right after the link is up (default 256)
                 Promise.resolve(peripheral.connectAsync(mtu ? { mtu } : undefined)),
                 connectMs,
@@ -282,13 +260,13 @@ export class GattProxy {
 
         let discovered: { characteristics?: any[] };
         try {
-            discovered = await withTimeout(
+            discovered = await this.withTimeout(
                 Promise.resolve(peripheral.discoverAllServicesAndCharacteristicsAsync()),
                 SERVICES_TIMEOUT_MS,
                 `Service discovery timeout for ${address}`,
             );
         } catch (e) {
-            await withTimeout(
+            await this.withTimeout(
                 Promise.resolve(peripheral.disconnectAsync()),
                 DISCONNECT_TIMEOUT_MS,
                 'disconnect timeout',
@@ -351,7 +329,7 @@ export class GattProxy {
             conn.passive.delete(key);
             this.addNotifyListener(conn, ch, key);
             // Writes the CCCD; without one the device answers with an error.
-            await withTimeout(Promise.resolve(ch.subscribeAsync()), OP_TIMEOUT_MS, `Subscribe timeout on ${key}`);
+            await this.withTimeout(Promise.resolve(ch.subscribeAsync()), OP_TIMEOUT_MS, `Subscribe timeout on ${key}`);
         });
     }
 
@@ -365,7 +343,11 @@ export class GattProxy {
             if (conn.passive.delete(key)) {
                 return; // no CCCD was written
             }
-            await withTimeout(Promise.resolve(ch.unsubscribeAsync()), OP_TIMEOUT_MS, `Unsubscribe timeout on ${key}`);
+            await this.withTimeout(
+                Promise.resolve(ch.unsubscribeAsync()),
+                OP_TIMEOUT_MS,
+                `Unsubscribe timeout on ${key}`,
+            );
         });
     }
 
@@ -389,7 +371,7 @@ export class GattProxy {
                 // A long write: one prepare-write round trip per part.
                 timeoutMs += Math.ceil(data.length / (conn.mtu - 5)) * 200;
             }
-            await withTimeout(
+            await this.withTimeout(
                 Promise.resolve(ch.writeAsync(data, !!p.withoutResponse)),
                 timeoutMs,
                 `Write timeout on ${key}`,
@@ -399,7 +381,7 @@ export class GattProxy {
 
     public read(owner: string, p: GattCharPayload): Promise<string> {
         return this.op(owner, p, async (_conn, ch, key) => {
-            const data: Buffer = await withTimeout(
+            const data: Buffer = await this.withTimeout(
                 Promise.resolve(ch.readAsync()),
                 OP_TIMEOUT_MS,
                 `Read timeout on ${key}`,
@@ -416,7 +398,7 @@ export class GattProxy {
     public readDescriptor(owner: string, p: GattDescriptorPayload): Promise<string> {
         return this.op(owner, p, async (conn, ch, key) => {
             const d = await this.findDescriptor(conn, ch, key, p.descriptor);
-            const data: Buffer = await withTimeout(
+            const data: Buffer = await this.withTimeout(
                 Promise.resolve(d.readValueAsync()),
                 OP_TIMEOUT_MS,
                 `Read timeout on descriptor ${normalizeUuid(p.descriptor)} of ${key}`,
@@ -432,7 +414,7 @@ export class GattProxy {
         }
         return this.op(owner, p, async (conn, ch, key) => {
             const d = await this.findDescriptor(conn, ch, key, p.descriptor);
-            await withTimeout(
+            await this.withTimeout(
                 Promise.resolve(d.writeValueAsync(Buffer.from(hex, 'hex'))),
                 OP_TIMEOUT_MS,
                 `Write timeout on descriptor ${normalizeUuid(p.descriptor)} of ${key}`,
@@ -461,11 +443,35 @@ export class GattProxy {
 
     // --- internals ---------------------------------------------------------
 
+    private withTimeout<T>(p: Promise<T>, ms: number, msg: string, onTimeout?: () => void): Promise<T> {
+        const timers = this.host.timers;
+        return new Promise<T>((resolve, reject) => {
+            const t = timers.setTimeout(() => {
+                try {
+                    onTimeout?.();
+                } catch {
+                    // ignore
+                }
+                reject(new Error(msg));
+            }, ms);
+            p.then(
+                v => {
+                    timers.clearTimeout(t);
+                    resolve(v);
+                },
+                e => {
+                    timers.clearTimeout(t);
+                    reject(e instanceof Error ? e : new Error(String(e)));
+                },
+            );
+        });
+    }
+
     // Pause the scan for GATT work, or extend the running pause.
     private async holdScan(): Promise<void> {
         if (this.releaseTimer) {
-            clearTimeout(this.releaseTimer);
-            this.releaseTimer = null;
+            this.host.timers.clearTimeout(this.releaseTimer);
+            this.releaseTimer = undefined;
         }
         if (this.holding) {
             return;
@@ -474,7 +480,7 @@ export class GattProxy {
         this.holdSince = Date.now();
         await this.host.suspendScan();
         // Let the controller drain queued advertising reports before connecting.
-        await sleep(this.timing.settleMs);
+        await this.host.timers.delay(this.timing.settleMs);
     }
 
     private releaseScanNow(): void {
@@ -482,8 +488,8 @@ export class GattProxy {
             return;
         }
         if (this.releaseTimer) {
-            clearTimeout(this.releaseTimer);
-            this.releaseTimer = null;
+            this.host.timers.clearTimeout(this.releaseTimer);
+            this.releaseTimer = undefined;
         }
         this.holding = false;
         void this.host.resumeScan().catch(e => this.host.log.debug(`gatt: resume scan: ${e}`));
@@ -496,15 +502,15 @@ export class GattProxy {
             return;
         }
         if (this.releaseTimer) {
-            clearTimeout(this.releaseTimer);
-            this.releaseTimer = null;
+            this.host.timers.clearTimeout(this.releaseTimer);
+            this.releaseTimer = undefined;
         }
         const held = Date.now() - this.holdSince;
         const delay = this.connections.size
             ? Math.max(0, this.timing.maxHoldMs - held)
             : Math.max(this.timing.releaseDelayMs, 0);
-        this.releaseTimer = setTimeout(() => {
-            this.releaseTimer = null;
+        this.releaseTimer = this.host.timers.setTimeout(() => {
+            this.releaseTimer = undefined;
             this.releaseScanNow();
         }, delay);
     }
@@ -545,7 +551,7 @@ export class GattProxy {
     private async discoverDescriptors(conn: Conn, ch: any, key: string): Promise<Map<string, any>> {
         let map = conn.descriptors.get(key);
         if (!map) {
-            const list: any[] = await withTimeout(
+            const list: any[] = await this.withTimeout(
                 Promise.resolve(ch.discoverDescriptorsAsync()),
                 OP_TIMEOUT_MS,
                 `Descriptor discovery timeout on ${key}`,
@@ -661,7 +667,7 @@ export class GattProxy {
         }
         this.cleanup(conn);
         if (disconnectLink) {
-            await withTimeout(
+            await this.withTimeout(
                 Promise.resolve(conn.peripheral.disconnectAsync()),
                 DISCONNECT_TIMEOUT_MS,
                 `Disconnect timeout for ${conn.address}`,

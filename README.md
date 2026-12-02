@@ -149,6 +149,9 @@ into your own adapter**. It handles subscribe/unsubscribe, converts HEX back to
 as soon as it starts; open GATT connections are reported via `onDisconnect` when
 it stops. An optional third constructor argument `onConnectionChange(connected)`
 tells you when the gateway confirmed a subscription or went away.
+Its timeouts run on the adapter's own `setTimeout`/`clearTimeout`, which
+js-controller clears when the adapter stops; a mock adapter in your unit tests
+needs these two methods as well.
 
 ```ts
 import { BleGatewayClient } from './lib/ble-gateway-client';
@@ -214,6 +217,7 @@ service UUID as plain string, like before.
 ### **WORK IN PROGRESS**
 * (@GermanBluefox) The settings page is translated into all languages (the translation files held texts of another adapter)
 * (@GermanBluefox) The controller is passed to noble directly instead of through the environment variable `NOBLE_HCI_DEVICE_ID`
+* (@GermanBluefox) All timers run on the adapter's `setTimeout`/`setInterval`/`delay`, so js-controller clears them when the adapter stops. The client helper uses the adapter's `setTimeout`/`clearTimeout` too
 
 ### 0.2.0 (2026-12-02)
 * (@GermanBluefox) GATT proxy: `gattConnect` accepts the MTU to request and reports the negotiated MTU, which is now the smaller of both sides (noble took the device's MTU, so larger writes were sent in one packet and long reads ended too early)

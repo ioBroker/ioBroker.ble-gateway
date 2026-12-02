@@ -12,6 +12,8 @@ const HCI_ACLDATA_PKT = 0x02;
 const HCI_EVENT_PKT = 0x04;
 const EVT_CMD_COMPLETE = 0x0e;
 
+import type { AdapterTimers } from './timers';
+
 const READ_BD_ADDR_OGF = 0x04;
 const READ_BD_ADDR_OCF = 0x0009;
 const READ_LOCAL_NAME_OGF = 0x03;
@@ -109,23 +111,21 @@ function sanitizeName(raw: Buffer): string {
 // (its fd is already closed), and probes only run on demand.
 const startedSockets: HciSocketLike[] = [];
 
-function probe(Ctor: HciSocketCtor, devId: number, timeoutMs: number): Promise<HciInfo | null> {
+function probe(Ctor: HciSocketCtor, devId: number, timers: AdapterTimers, timeoutMs: number): Promise<HciInfo | null> {
     return new Promise(resolve => {
         const s = new Ctor();
         startedSockets.push(s);
         let address: string | null = null;
         let name: string | null = null;
         let done = false;
-        let timer: NodeJS.Timeout | null = null;
+        const own: { timer?: ioBroker.Timeout } = {};
 
         const finish = (result: HciInfo | null): void => {
             if (done) {
                 return;
             }
             done = true;
-            if (timer) {
-                clearTimeout(timer);
-            }
+            timers.clearTimeout(own.timer);
             try {
                 s.stop();
             } catch {
@@ -138,7 +138,7 @@ function probe(Ctor: HciSocketCtor, devId: number, timeoutMs: number): Promise<H
             });
             resolve(result);
         };
-        timer = setTimeout(() => {
+        own.timer = timers.setTimeout(() => {
             finish(address ? { devId, address, name: name ?? '' } : null);
         }, timeoutMs);
 
@@ -180,16 +180,16 @@ function probe(Ctor: HciSocketCtor, devId: number, timeoutMs: number): Promise<H
 // controller.
 let inflight: Promise<HciInfo[]> | null = null;
 
-export function readHciInfos(timeoutMs = 1500): Promise<HciInfo[]> {
+export function readHciInfos(timers: AdapterTimers, timeoutMs = 1500): Promise<HciInfo[]> {
     if (!inflight) {
-        inflight = doReadHciInfos(timeoutMs).finally(() => {
+        inflight = doReadHciInfos(timers, timeoutMs).finally(() => {
             inflight = null;
         });
     }
     return inflight;
 }
 
-async function doReadHciInfos(timeoutMs: number): Promise<HciInfo[]> {
+async function doReadHciInfos(timers: AdapterTimers, timeoutMs: number): Promise<HciInfo[]> {
     const Ctor = loadHciSocket();
     if (!Ctor) {
         return [];
@@ -204,7 +204,7 @@ async function doReadHciInfos(timeoutMs: number): Promise<HciInfo[]> {
     ids.sort((a, b) => a - b);
     const out: HciInfo[] = [];
     for (const devId of ids) {
-        const info = await probe(Ctor, devId, timeoutMs);
+        const info = await probe(Ctor, devId, timers, timeoutMs);
         if (info) {
             out.push(info);
         }

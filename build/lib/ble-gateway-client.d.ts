@@ -62,6 +62,8 @@ interface AdapterLike {
     getForeignStateAsync(id: string): Promise<{
         val: unknown;
     } | null | undefined>;
+    setTimeout: (callback: () => void, ms: number) => ioBroker.Timeout | undefined;
+    clearTimeout: (timer: ioBroker.Timeout | undefined) => void;
 }
 /** Rejection of `request()` when the gateway did not answer in time. */
 export declare class BleGatewayTimeoutError extends Error {

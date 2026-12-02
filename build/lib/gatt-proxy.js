@@ -24,27 +24,6 @@ const OP_TIMEOUT_MS = 5000;
 const DISCONNECT_TIMEOUT_MS = 5000;
 const ATT_OP_EXECUTE_WRITE_REQ = 0x18;
 const DEFAULT_SCAN_PAUSE = { settleMs: 300, releaseDelayMs: 1500, maxHoldMs: 15000 };
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-function withTimeout(p, ms, msg, onTimeout) {
-    return new Promise((resolve, reject) => {
-        const t = setTimeout(() => {
-            try {
-                onTimeout?.();
-            }
-            catch {
-                // ignore
-            }
-            reject(new Error(msg));
-        }, ms);
-        p.then(v => {
-            clearTimeout(t);
-            resolve(v);
-        }, e => {
-            clearTimeout(t);
-            reject(e instanceof Error ? e : new Error(String(e)));
-        });
-    });
-}
 function clampMs(value, def, max) {
     const n = parseInt(value, 10);
     return Number.isFinite(n) && n > 0 ? Math.min(n, max) : def;
@@ -86,7 +65,7 @@ class GattProxy {
     // Scan pause for the current GATT session.
     holding = false;
     holdSince = 0;
-    releaseTimer = null;
+    releaseTimer;
     constructor(host, timing = {}) {
         this.host = host;
         this.timing = { ...DEFAULT_SCAN_PAUSE, ...timing };
@@ -145,7 +124,7 @@ class GattProxy {
             // held for a previous connect must end now.
             const quick = await Promise.race([
                 found.then(() => true, () => true),
-                sleep(100).then(() => false),
+                this.host.timers.delay(100).then(() => false),
             ]);
             if (!quick) {
                 this.releaseScanNow();
@@ -181,16 +160,16 @@ class GattProxy {
         }
         else {
             this.host.log.debug(`gatt: ${owner} connecting ${address}${mtu ? ` (MTU ${mtu})` : ''}...`);
-            await withTimeout(
+            await this.withTimeout(
             // noble requests the MTU right after the link is up (default 256)
             Promise.resolve(peripheral.connectAsync(mtu ? { mtu } : undefined)), connectMs, `Connect timeout for ${address}`, () => peripheral.cancelConnect?.());
         }
         let discovered;
         try {
-            discovered = await withTimeout(Promise.resolve(peripheral.discoverAllServicesAndCharacteristicsAsync()), SERVICES_TIMEOUT_MS, `Service discovery timeout for ${address}`);
+            discovered = await this.withTimeout(Promise.resolve(peripheral.discoverAllServicesAndCharacteristicsAsync()), SERVICES_TIMEOUT_MS, `Service discovery timeout for ${address}`);
         }
         catch (e) {
-            await withTimeout(Promise.resolve(peripheral.disconnectAsync()), DISCONNECT_TIMEOUT_MS, 'disconnect timeout').catch(() => undefined);
+            await this.withTimeout(Promise.resolve(peripheral.disconnectAsync()), DISCONNECT_TIMEOUT_MS, 'disconnect timeout').catch(() => undefined);
             throw e;
         }
         const id = `gatt${++this.counter}`;
@@ -244,7 +223,7 @@ class GattProxy {
             conn.passive.delete(key);
             this.addNotifyListener(conn, ch, key);
             // Writes the CCCD; without one the device answers with an error.
-            await withTimeout(Promise.resolve(ch.subscribeAsync()), OP_TIMEOUT_MS, `Subscribe timeout on ${key}`);
+            await this.withTimeout(Promise.resolve(ch.subscribeAsync()), OP_TIMEOUT_MS, `Subscribe timeout on ${key}`);
         });
     }
     unsubscribe(owner, p) {
@@ -257,7 +236,7 @@ class GattProxy {
             if (conn.passive.delete(key)) {
                 return; // no CCCD was written
             }
-            await withTimeout(Promise.resolve(ch.unsubscribeAsync()), OP_TIMEOUT_MS, `Unsubscribe timeout on ${key}`);
+            await this.withTimeout(Promise.resolve(ch.unsubscribeAsync()), OP_TIMEOUT_MS, `Unsubscribe timeout on ${key}`);
         });
     }
     write(owner, p) {
@@ -278,12 +257,12 @@ class GattProxy {
                 // A long write: one prepare-write round trip per part.
                 timeoutMs += Math.ceil(data.length / (conn.mtu - 5)) * 200;
             }
-            await withTimeout(Promise.resolve(ch.writeAsync(data, !!p.withoutResponse)), timeoutMs, `Write timeout on ${key}`);
+            await this.withTimeout(Promise.resolve(ch.writeAsync(data, !!p.withoutResponse)), timeoutMs, `Write timeout on ${key}`);
         });
     }
     read(owner, p) {
         return this.op(owner, p, async (_conn, ch, key) => {
-            const data = await withTimeout(Promise.resolve(ch.readAsync()), OP_TIMEOUT_MS, `Read timeout on ${key}`);
+            const data = await this.withTimeout(Promise.resolve(ch.readAsync()), OP_TIMEOUT_MS, `Read timeout on ${key}`);
             return Buffer.isBuffer(data) ? data.toString('hex') : '';
         });
     }
@@ -294,7 +273,7 @@ class GattProxy {
     readDescriptor(owner, p) {
         return this.op(owner, p, async (conn, ch, key) => {
             const d = await this.findDescriptor(conn, ch, key, p.descriptor);
-            const data = await withTimeout(Promise.resolve(d.readValueAsync()), OP_TIMEOUT_MS, `Read timeout on descriptor ${(0, uuid_1.normalizeUuid)(p.descriptor)} of ${key}`);
+            const data = await this.withTimeout(Promise.resolve(d.readValueAsync()), OP_TIMEOUT_MS, `Read timeout on descriptor ${(0, uuid_1.normalizeUuid)(p.descriptor)} of ${key}`);
             return Buffer.isBuffer(data) ? data.toString('hex') : '';
         });
     }
@@ -305,7 +284,7 @@ class GattProxy {
         }
         return this.op(owner, p, async (conn, ch, key) => {
             const d = await this.findDescriptor(conn, ch, key, p.descriptor);
-            await withTimeout(Promise.resolve(d.writeValueAsync(Buffer.from(hex, 'hex'))), OP_TIMEOUT_MS, `Write timeout on descriptor ${(0, uuid_1.normalizeUuid)(p.descriptor)} of ${key}`);
+            await this.withTimeout(Promise.resolve(d.writeValueAsync(Buffer.from(hex, 'hex'))), OP_TIMEOUT_MS, `Write timeout on descriptor ${(0, uuid_1.normalizeUuid)(p.descriptor)} of ${key}`);
         });
     }
     async disconnect(owner, connectionId) {
@@ -325,11 +304,32 @@ class GattProxy {
         this.releaseScanNow();
     }
     // --- internals ---------------------------------------------------------
+    withTimeout(p, ms, msg, onTimeout) {
+        const timers = this.host.timers;
+        return new Promise((resolve, reject) => {
+            const t = timers.setTimeout(() => {
+                try {
+                    onTimeout?.();
+                }
+                catch {
+                    // ignore
+                }
+                reject(new Error(msg));
+            }, ms);
+            p.then(v => {
+                timers.clearTimeout(t);
+                resolve(v);
+            }, e => {
+                timers.clearTimeout(t);
+                reject(e instanceof Error ? e : new Error(String(e)));
+            });
+        });
+    }
     // Pause the scan for GATT work, or extend the running pause.
     async holdScan() {
         if (this.releaseTimer) {
-            clearTimeout(this.releaseTimer);
-            this.releaseTimer = null;
+            this.host.timers.clearTimeout(this.releaseTimer);
+            this.releaseTimer = undefined;
         }
         if (this.holding) {
             return;
@@ -338,15 +338,15 @@ class GattProxy {
         this.holdSince = Date.now();
         await this.host.suspendScan();
         // Let the controller drain queued advertising reports before connecting.
-        await sleep(this.timing.settleMs);
+        await this.host.timers.delay(this.timing.settleMs);
     }
     releaseScanNow() {
         if (!this.holding) {
             return;
         }
         if (this.releaseTimer) {
-            clearTimeout(this.releaseTimer);
-            this.releaseTimer = null;
+            this.host.timers.clearTimeout(this.releaseTimer);
+            this.releaseTimer = undefined;
         }
         this.holding = false;
         void this.host.resumeScan().catch(e => this.host.log.debug(`gatt: resume scan: ${e}`));
@@ -358,15 +358,15 @@ class GattProxy {
             return;
         }
         if (this.releaseTimer) {
-            clearTimeout(this.releaseTimer);
-            this.releaseTimer = null;
+            this.host.timers.clearTimeout(this.releaseTimer);
+            this.releaseTimer = undefined;
         }
         const held = Date.now() - this.holdSince;
         const delay = this.connections.size
             ? Math.max(0, this.timing.maxHoldMs - held)
             : Math.max(this.timing.releaseDelayMs, 0);
-        this.releaseTimer = setTimeout(() => {
-            this.releaseTimer = null;
+        this.releaseTimer = this.host.timers.setTimeout(() => {
+            this.releaseTimer = undefined;
             this.releaseScanNow();
         }, delay);
     }
@@ -404,7 +404,7 @@ class GattProxy {
     async discoverDescriptors(conn, ch, key) {
         let map = conn.descriptors.get(key);
         if (!map) {
-            const list = await withTimeout(Promise.resolve(ch.discoverDescriptorsAsync()), OP_TIMEOUT_MS, `Descriptor discovery timeout on ${key}`);
+            const list = await this.withTimeout(Promise.resolve(ch.discoverDescriptorsAsync()), OP_TIMEOUT_MS, `Descriptor discovery timeout on ${key}`);
             map = new Map();
             for (const d of list || []) {
                 map.set((0, uuid_1.normalizeUuid)(String(d.uuid)), d);
@@ -507,7 +507,7 @@ class GattProxy {
         }
         this.cleanup(conn);
         if (disconnectLink) {
-            await withTimeout(Promise.resolve(conn.peripheral.disconnectAsync()), DISCONNECT_TIMEOUT_MS, `Disconnect timeout for ${conn.address}`).catch(e => this.host.log.debug(`gatt: ${e.message}`));
+            await this.withTimeout(Promise.resolve(conn.peripheral.disconnectAsync()), DISCONNECT_TIMEOUT_MS, `Disconnect timeout for ${conn.address}`).catch(e => this.host.log.debug(`gatt: ${e.message}`));
         }
         this.host.log.debug(`gatt: ${conn.owner} closed ${conn.address} (${conn.id})`);
         this.releaseScanSoon();

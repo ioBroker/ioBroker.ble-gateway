@@ -1,3 +1,4 @@
+import type { AdapterTimers } from './timers';
 interface MinimalLogger {
     info(msg: string): void;
     warn(msg: string): void;
@@ -24,6 +25,7 @@ export type AdvertisementHandler = (adv: Advertisement, peripheral: any) => void
 export declare class BleScanner {
     private readonly noble;
     private readonly log;
+    private readonly timers;
     private scanning;
     private wanted;
     private suspendCount;
@@ -33,7 +35,7 @@ export declare class BleScanner {
     private onDiscover;
     private scanStartedAt;
     private lastAdvAt;
-    constructor(noble: any, log: MinimalLogger);
+    constructor(noble: any, log: MinimalLogger, timers: AdapterTimers);
     getPowerState(): string;
     isPoweredOn(): boolean;
     isScanning(): boolean;

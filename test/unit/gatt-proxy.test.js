@@ -60,10 +60,18 @@ function makePeripheral(linkMtu = 247) {
     return p;
 }
 
+// Stands in for the adapter's setTimeout/clearTimeout/delay.
+const timers = {
+    setTimeout: (cb, ms) => setTimeout(cb, ms),
+    clearTimeout: timer => clearTimeout(timer),
+    delay: ms => new Promise(resolve => setTimeout(resolve, ms)),
+};
+
 function makeProxy(peripheral) {
     const sent = [];
     const host = {
         log: { info() {}, warn() {}, error() {}, debug() {} },
+        timers,
         findPeripheral: async () => peripheral,
         suspendScan: async () => {},
         resumeScan: async () => {},

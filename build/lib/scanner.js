@@ -19,6 +19,7 @@ exports.BleScanner = void 0;
 class BleScanner {
     noble;
     log;
+    timers;
     scanning = false;
     wanted = false;
     suspendCount = 0;
@@ -32,9 +33,10 @@ class BleScanner {
     // For the watchdog: when the current scan started and when the last advertisement came.
     scanStartedAt = 0;
     lastAdvAt = 0;
-    constructor(noble, log) {
+    constructor(noble, log, timers) {
         this.noble = noble;
         this.log = log;
+        this.timers = timers;
         if (typeof noble?.on === 'function') {
             // noble stops the scan by itself before every connect (and on some
             // controller errors) without telling us — bring it back if wanted.
@@ -78,13 +80,13 @@ class BleScanner {
                     // ignore
                 }
             };
-            const timer = setTimeout(() => {
+            const timer = this.timers.setTimeout(() => {
                 safeRemove();
                 reject(new Error(`Bluetooth adapter not powered on (state=${this.getPowerState()})`));
             }, timeoutMs);
             onState = (s) => {
                 if (s === 'poweredOn') {
-                    clearTimeout(timer);
+                    this.timers.clearTimeout(timer);
                     safeRemove();
                     resolve();
                 }
@@ -93,7 +95,7 @@ class BleScanner {
                 this.noble.on('stateChange', onState);
             }
             catch (e) {
-                clearTimeout(timer);
+                this.timers.clearTimeout(timer);
                 reject(e instanceof Error ? e : new Error(String(e)));
             }
         });

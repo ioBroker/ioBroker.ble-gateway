@@ -80,22 +80,20 @@ function sanitizeName(raw) {
 // socket reachable means its destructor never runs. Each one is a few bytes
 // (its fd is already closed), and probes only run on demand.
 const startedSockets = [];
-function probe(Ctor, devId, timeoutMs) {
+function probe(Ctor, devId, timers, timeoutMs) {
     return new Promise(resolve => {
         const s = new Ctor();
         startedSockets.push(s);
         let address = null;
         let name = null;
         let done = false;
-        let timer = null;
+        const own = {};
         const finish = (result) => {
             if (done) {
                 return;
             }
             done = true;
-            if (timer) {
-                clearTimeout(timer);
-            }
+            timers.clearTimeout(own.timer);
             try {
                 s.stop();
             }
@@ -109,7 +107,7 @@ function probe(Ctor, devId, timeoutMs) {
             });
             resolve(result);
         };
-        timer = setTimeout(() => {
+        own.timer = timers.setTimeout(() => {
             finish(address ? { devId, address, name: name ?? '' } : null);
         }, timeoutMs);
         s.on('error', () => finish(null));
@@ -149,15 +147,15 @@ function probe(Ctor, devId, timeoutMs) {
 // share one probe run instead of opening parallel raw sockets on the same
 // controller.
 let inflight = null;
-function readHciInfos(timeoutMs = 1500) {
+function readHciInfos(timers, timeoutMs = 1500) {
     if (!inflight) {
-        inflight = doReadHciInfos(timeoutMs).finally(() => {
+        inflight = doReadHciInfos(timers, timeoutMs).finally(() => {
             inflight = null;
         });
     }
     return inflight;
 }
-async function doReadHciInfos(timeoutMs) {
+async function doReadHciInfos(timers, timeoutMs) {
     const Ctor = loadHciSocket();
     if (!Ctor) {
         return [];
@@ -173,7 +171,7 @@ async function doReadHciInfos(timeoutMs) {
     ids.sort((a, b) => a - b);
     const out = [];
     for (const devId of ids) {
-        const info = await probe(Ctor, devId, timeoutMs);
+        const info = await probe(Ctor, devId, timers, timeoutMs);
         if (info) {
             out.push(info);
         }

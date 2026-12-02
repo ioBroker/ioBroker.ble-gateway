@@ -226,7 +226,7 @@ class BleGatewayClient {
     gattConnections = new Map();
     // subscription ids waiting to be (re)sent to the gateway
     pending = new Set();
-    flushTimer = null;
+    flushTimer;
     watching = null;
     aliveKnown = false;
     gatewayAlive = false;
@@ -307,7 +307,7 @@ class BleGatewayClient {
     request(command, message, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
         return new Promise((resolve, reject) => {
             let settled = false;
-            const timer = setTimeout(() => {
+            const timer = this.adapter.setTimeout(() => {
                 if (!settled) {
                     settled = true;
                     reject(new BleGatewayTimeoutError(`${this.gateway} did not answer ${command} within ${timeoutMs} ms`));
@@ -318,7 +318,7 @@ class BleGatewayClient {
                     return;
                 }
                 settled = true;
-                clearTimeout(timer);
+                this.adapter.clearTimeout(timer);
                 const r = res;
                 if (res instanceof Error) {
                     reject(res);
@@ -454,8 +454,8 @@ class BleGatewayClient {
     }
     clearFlushTimer() {
         if (this.flushTimer) {
-            clearTimeout(this.flushTimer);
-            this.flushTimer = null;
+            this.adapter.clearTimeout(this.flushTimer);
+            this.flushTimer = undefined;
         }
     }
     /** Send the given subscriptions after `delayMs` (joins an already scheduled send). */
@@ -466,8 +466,8 @@ class BleGatewayClient {
         if (this.flushTimer || this.destroyed) {
             return;
         }
-        this.flushTimer = setTimeout(() => {
-            this.flushTimer = null;
+        this.flushTimer = this.adapter.setTimeout(() => {
+            this.flushTimer = undefined;
             if (!this.gatewayAlive || this.destroyed) {
                 return;
             }

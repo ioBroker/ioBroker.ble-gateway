@@ -5,6 +5,7 @@ const node_fs_1 = require("node:fs");
 const scanner_1 = require("./lib/scanner");
 const hci_info_1 = require("./lib/hci-info");
 const gatt_proxy_1 = require("./lib/gatt-proxy");
+const noble_hci_patch_1 = require("./lib/noble-hci-patch");
 const uuid_1 = require("./lib/uuid");
 const used_resources_1 = require("./lib/used-resources");
 const MAC_RE = /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/i;
@@ -22,6 +23,9 @@ const GATT_COMMANDS = new Set([
     'gattUnsubscribe',
     'gattWrite',
     'gattRead',
+    'gattDescriptors',
+    'gattReadDescriptor',
+    'gattWriteDescriptor',
     'gattDisconnect',
 ]);
 function readSysFile(path) {
@@ -301,6 +305,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         if (!this.noble) {
             process.env.NOBLE_HCI_DEVICE_ID = String(hciId);
             const nobleModule = require('@stoprocent/noble');
+            this.patchNoble();
             try {
                 this.noble = nobleModule.withBindings('hci', { deviceId: hciId });
             }
@@ -757,6 +762,21 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                 case 'gattRead':
                     result = { ok: true, data: await this.gatt.read(owner, msg) };
                     break;
+                case 'gattDescriptors':
+                    result = {
+                        ok: true,
+                        descriptors: await this.gatt.descriptors(owner, msg),
+                    };
+                    break;
+                case 'gattReadDescriptor':
+                    result = {
+                        ok: true,
+                        data: await this.gatt.readDescriptor(owner, msg),
+                    };
+                    break;
+                case 'gattWriteDescriptor':
+                    await this.gatt.writeDescriptor(owner, msg);
+                    break;
                 case 'gattDisconnect':
                     await this.gatt.disconnect(owner, msg.connectionId);
                     await this.maybeUnwatch(owner);
@@ -769,6 +789,19 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             // Offline devices are normal for clients — they decide what to log.
             this.log.debug(`${obj.command} from ${owner} failed: ${message}`);
             reply({ error: message });
+        }
+    }
+    // MTU and ATT error fixes in noble's HCI GATT client (see noble-hci-patch.ts).
+    patchNoble() {
+        try {
+            const gattModule = require('@stoprocent/noble/lib/hci-socket/gatt.js');
+            const gattClass = typeof gattModule === 'function' ? gattModule : gattModule?.Gatt;
+            if (!(0, noble_hci_patch_1.applyNobleHciPatch)(gattClass?.prototype)) {
+                this.log.warn('Unknown noble version: the negotiated MTU may be too large and GATT errors show up as timeouts');
+            }
+        }
+        catch (e) {
+            this.log.warn(`Cannot patch noble's GATT client: ${e.message}`);
         }
     }
     // Extract the instance id (e.g. "wattcycle.0") from a message `from` field.

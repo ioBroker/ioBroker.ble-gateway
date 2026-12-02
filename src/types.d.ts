@@ -75,6 +75,11 @@ export interface GattConnectPayload {
     discoverTimeoutMs?: number;
     /** How long to wait for the link (default 15000, max 60000). */
     connectTimeoutMs?: number;
+    /**
+     * ATT MTU to request (23…517, default 256). The link gets the smaller of
+     * this and the device's MTU; `mtu` of the answer reports it.
+     */
+    mtu?: number;
 }
 
 export interface GattCharacteristicInfo {
@@ -89,15 +94,41 @@ export interface GattConnectResult {
     connectionId: string;
     address: string;
     characteristics: GattCharacteristicInfo[];
+    /**
+     * Negotiated ATT MTU of the link. A write command (`withoutResponse`) carries
+     * at most `mtu - 3` bytes; longer write requests are sent as long writes.
+     */
+    mtu: number;
 }
 
-/** Payload of `gattSubscribe`, `gattUnsubscribe`, `gattRead`. */
+/** Payload of `gattSubscribe`, `gattUnsubscribe`, `gattRead`, `gattDescriptors`. */
 export interface GattCharPayload {
     connectionId: string;
     /** Characteristic UUID, short or long form. */
     characteristic: string;
     /** Service UUID — only needed when the characteristic UUID exists in several services. */
     service?: string;
+}
+
+/** Payload of `gattSubscribe`. */
+export interface GattSubscribePayload extends GattCharPayload {
+    /**
+     * Only listen: forward notifications without writing the CCCD. For devices
+     * that notify without a Client Characteristic Configuration descriptor.
+     */
+    passive?: boolean;
+}
+
+/** Payload of `gattReadDescriptor`. */
+export interface GattDescriptorPayload extends GattCharPayload {
+    /** Descriptor UUID, short or long form, e.g. "2902". */
+    descriptor: string;
+}
+
+/** Payload of `gattWriteDescriptor`. */
+export interface GattDescriptorWritePayload extends GattDescriptorPayload {
+    /** HEX string. */
+    data: string;
 }
 
 /** Payload of `gattWrite`. */

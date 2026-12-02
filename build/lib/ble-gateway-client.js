@@ -43,11 +43,12 @@
 //
 // GATT (connect / read / write / notify) through the gateway:
 //
-//   const conn = await this.ble.gattConnect('aa:bb:cc:dd:ee:ff');
+//   const conn = await this.ble.gattConnect('aa:bb:cc:dd:ee:ff', { mtu: 333 }); // mtu optional
 //   try {
 //       await conn.subscribe('fff1', data => this.log.info(`notify ${data.toString('hex')}`));
-//       await conn.write('fff2', Buffer.from('0102', 'hex'));
+//       await conn.write('fff2', Buffer.from('0102', 'hex')); // without response: max. conn.mtu - 3 bytes
 //       const value = await conn.read('2a19');
+//       const desc = await conn.readDescriptor('fff1', '2901');
 //   } finally {
 //       await conn.disconnect();
 //   }
@@ -57,13 +58,13 @@
 // ---------------------------------------------------------------------------
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.BleGatewayClient = exports.BleGattConnection = exports.BleGatewayTimeoutError = void 0;
-// Same canonical form as the gateway: "0000FFF1-0000-1000-8000-00805F9B34FB" → "fff1".
+// Same canonical form as the gateway: "0000FFF1-0000-1000-8000-00805F9B34FB" → "fff1", "ff" → "00ff".
 function normalizeUuid(u) {
     const s = (u || '').toLowerCase().replace(/[^0-9a-f]/g, '');
     if (s.length === 32 && s.startsWith('0000') && s.endsWith('00001000800000805f9b34fb')) {
         return s.slice(4, 8);
     }
-    return s;
+    return s.length > 0 && s.length < 4 ? s.padStart(4, '0') : s;
 }
 const DEFAULT_REQUEST_TIMEOUT_MS = 10000;
 // The gateway may wait up to 15 s for the controller to power on before it answers a subscribe.
@@ -81,16 +82,22 @@ class BleGattConnection {
     id;
     address;
     characteristics;
+    /**
+     * Negotiated ATT MTU of the link. A write without response carries at most
+     * `mtu - 3` bytes. 23 if the gateway is older than 0.2.0 and did not report it.
+     */
+    mtu;
     client;
     notifyHandlers = new Map();
     disconnectHandlers = [];
     closed = false;
     // Internal: created by BleGatewayClient.gattConnect().
-    constructor(client, id, address, characteristics) {
+    constructor(client, id, address, characteristics, mtu = 23) {
         this.client = client;
         this.id = id;
         this.address = address;
         this.characteristics = characteristics;
+        this.mtu = mtu;
     }
     isOpen() {
         return !this.closed;
@@ -100,10 +107,19 @@ class BleGattConnection {
         const want = normalizeUuid(uuid);
         return this.characteristics.find(c => c.uuid === want);
     }
-    /** Enable notifications; `onData` receives every notified value. */
-    async subscribe(characteristic, onData, service) {
-        this.notifyHandlers.set(this.key(characteristic, service), onData);
-        await this.client.request('gattSubscribe', { connectionId: this.id, characteristic, service });
+    /**
+     * Enable notifications; `onData` receives every notified value. The third
+     * argument is the service UUID or `{ service, passive }`.
+     */
+    async subscribe(characteristic, onData, options) {
+        const opts = typeof options === 'string' ? { service: options } : options || {};
+        this.notifyHandlers.set(this.key(characteristic, opts.service), onData);
+        await this.client.request('gattSubscribe', {
+            connectionId: this.id,
+            characteristic,
+            service: opts.service,
+            ...(opts.passive ? { passive: true } : {}),
+        });
     }
     async unsubscribe(characteristic, service) {
         this.notifyHandlers.delete(this.key(characteristic, service));
@@ -126,6 +142,35 @@ class BleGattConnection {
             service,
         });
         return Buffer.from(r?.data || '', 'hex');
+    }
+    /** UUIDs of the descriptors of a characteristic (gateway ≥ 0.2.0). */
+    async descriptors(characteristic, service) {
+        const r = await this.client.request('gattDescriptors', {
+            connectionId: this.id,
+            characteristic,
+            service,
+        });
+        return r?.descriptors || [];
+    }
+    /** Read a descriptor, e.g. "2901" (gateway ≥ 0.2.0). */
+    async readDescriptor(characteristic, descriptor, service) {
+        const r = await this.client.request('gattReadDescriptor', {
+            connectionId: this.id,
+            characteristic,
+            service,
+            descriptor,
+        });
+        return Buffer.from(r?.data || '', 'hex');
+    }
+    /** Write a descriptor (gateway ≥ 0.2.0). */
+    async writeDescriptor(characteristic, descriptor, data, service) {
+        await this.client.request('gattWriteDescriptor', {
+            connectionId: this.id,
+            characteristic,
+            service,
+            descriptor,
+            data: data.toString('hex'),
+        });
     }
     /** Close the link. Safe to call twice or after the link dropped. */
     async disconnect() {
@@ -243,10 +288,15 @@ class BleGatewayClient {
         }
         const discoverTimeoutMs = opts.discoverTimeoutMs ?? 15000;
         const connectTimeoutMs = opts.connectTimeoutMs ?? 15000;
-        const r = await this.request('gattConnect', { address: address.toLowerCase(), discoverTimeoutMs, connectTimeoutMs }, 
+        const r = await this.request('gattConnect', {
+            address: address.toLowerCase(),
+            discoverTimeoutMs,
+            connectTimeoutMs,
+            ...(opts.mtu ? { mtu: opts.mtu } : {}),
+        }, 
         // discovery + link + service discovery (10 s on the gateway) + margin
         discoverTimeoutMs + connectTimeoutMs + 15000);
-        const conn = new BleGattConnection(this, r.connectionId, r.address, r.characteristics || []);
+        const conn = new BleGattConnection(this, r.connectionId, r.address, r.characteristics || [], r.mtu || 23);
         this.gattConnections.set(conn.id, conn);
         return conn;
     }

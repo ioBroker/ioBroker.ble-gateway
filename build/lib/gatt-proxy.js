@@ -16,11 +16,13 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.GattProxy = void 0;
 const uuid_1 = require("./uuid");
+const noble_hci_patch_1 = require("./noble-hci-patch");
 const DEFAULT_DISCOVER_TIMEOUT_MS = 15000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 15000;
 const SERVICES_TIMEOUT_MS = 10000;
 const OP_TIMEOUT_MS = 5000;
 const DISCONNECT_TIMEOUT_MS = 5000;
+const ATT_OP_EXECUTE_WRITE_REQ = 0x18;
 const DEFAULT_SCAN_PAUSE = { settleMs: 300, releaseDelayMs: 1500, maxHoldMs: 15000 };
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 function withTimeout(p, ms, msg, onTimeout) {
@@ -46,6 +48,32 @@ function withTimeout(p, ms, msg, onTimeout) {
 function clampMs(value, def, max) {
     const n = parseInt(value, 10);
     return Number.isFinite(n) && n > 0 ? Math.min(n, max) : def;
+}
+/** Requested ATT MTU, or undefined for noble's default (256). */
+function requestedMtu(value) {
+    if (value === undefined || value === null || value === '') {
+        return undefined;
+    }
+    const n = typeof value === 'number' ? Math.floor(value) : typeof value === 'string' ? parseInt(value, 10) : NaN;
+    if (!Number.isFinite(n)) {
+        throw new Error(`Invalid mtu ${JSON.stringify(value)}`);
+    }
+    return Math.min(Math.max(n, noble_hci_patch_1.ATT_DEFAULT_MTU), noble_hci_patch_1.ATT_MAX_MTU);
+}
+/** ATT MTU noble uses for the link of a connected peripheral. */
+function linkMtu(peripheral) {
+    const n = Number((0, noble_hci_patch_1.getHciGatt)(peripheral)?._mtu ?? peripheral?.mtu);
+    return Number.isFinite(n) && n >= noble_hci_patch_1.ATT_DEFAULT_MTU ? n : noble_hci_patch_1.ATT_DEFAULT_MTU;
+}
+/** Attribute handles of a characteristic (value, CCCD, other descriptors), if noble exposes them. */
+function handleRange(gatt, ch) {
+    const info = gatt?._characteristics?.[ch?._serviceUuid]?.[ch?.uuid];
+    const start = Number(info?.startHandle ?? info?.valueHandle);
+    if (!Number.isFinite(start)) {
+        return null;
+    }
+    const end = Number(info?.endHandle);
+    return { start, end: Number.isFinite(end) && end >= start ? end : 0xffff };
 }
 class GattProxy {
     host;
@@ -95,6 +123,7 @@ class GattProxy {
         }
         const discoverMs = clampMs(payload.discoverTimeoutMs, DEFAULT_DISCOVER_TIMEOUT_MS, 60000);
         const connectMs = clampMs(payload.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS, 60000);
+        const mtu = requestedMtu(payload.mtu);
         if (this.connecting.has(address)) {
             throw new Error(`A connect to ${address} is already in progress`);
         }
@@ -126,7 +155,7 @@ class GattProxy {
             const run = async () => {
                 await this.holdScan();
                 try {
-                    return await this.doConnect(owner, address, peripheral, connectMs);
+                    return await this.doConnect(owner, address, peripheral, connectMs, mtu);
                 }
                 finally {
                     this.releaseScanSoon();
@@ -140,18 +169,21 @@ class GattProxy {
             this.connecting.delete(address);
         }
     }
-    async doConnect(owner, address, peripheral, connectMs) {
+    async doConnect(owner, address, peripheral, connectMs, mtu) {
         if (peripheral.state === 'connected') {
             // No connection of ours uses this address (connect() checked that),
             // yet noble holds a link: the controller reported an earlier
             // connect as failed (e.g. HCI 0x02) and completed it a moment
             // later, and noble adopted it. Use that link — connecting again
-            // would only fail with "Peripheral already connected".
+            // would only fail with "Peripheral already connected". Its MTU
+            // was negotiated already and cannot change.
             this.host.log.debug(`gatt: ${owner} takes over the open link to ${address}`);
         }
         else {
-            this.host.log.debug(`gatt: ${owner} connecting ${address}...`);
-            await withTimeout(Promise.resolve(peripheral.connectAsync()), connectMs, `Connect timeout for ${address}`, () => peripheral.cancelConnect?.());
+            this.host.log.debug(`gatt: ${owner} connecting ${address}${mtu ? ` (MTU ${mtu})` : ''}...`);
+            await withTimeout(
+            // noble requests the MTU right after the link is up (default 256)
+            Promise.resolve(peripheral.connectAsync(mtu ? { mtu } : undefined)), connectMs, `Connect timeout for ${address}`, () => peripheral.cancelConnect?.());
         }
         let discovered;
         try {
@@ -177,6 +209,8 @@ class GattProxy {
                 chars.set(uuid, ch);
             }
         }
+        // The MTU exchange was queued before the service discovery, so it is done.
+        const linkMtuValue = linkMtu(peripheral);
         const conn = {
             id,
             owner,
@@ -185,6 +219,9 @@ class GattProxy {
             characteristics,
             chars,
             listeners: new Map(),
+            passive: new Set(),
+            descriptors: new Map(),
+            mtu: linkMtuValue,
             onDisconnect: (reason) => this.handleLinkLoss(conn, reason),
             ops: Promise.resolve(),
             closed: false,
@@ -193,27 +230,20 @@ class GattProxy {
         peripheral.once('disconnect', conn.onDisconnect);
         this.connections.set(id, conn);
         this.host.onChange();
-        this.host.log.debug(`gatt: ${owner} connected ${address} as ${id} (${characteristics.length} characteristics)`);
-        return { connectionId: id, address, characteristics };
+        this.host.log.debug(`gatt: ${owner} connected ${address} as ${id} (${characteristics.length} characteristics, MTU ${linkMtuValue})`);
+        return { connectionId: id, address, characteristics, mtu: linkMtuValue };
     }
     subscribe(owner, p) {
         return this.op(owner, p, async (conn, ch, key) => {
-            if (!conn.listeners.has(key)) {
-                const listener = (data, isNotification) => {
-                    // 'data' also fires for read responses — only forward notifications.
-                    if (!isNotification || conn.closed) {
-                        return;
-                    }
-                    this.host.send(conn.owner, 'gattNotify', {
-                        connectionId: conn.id,
-                        service: (0, uuid_1.normalizeUuid)(String(ch._serviceUuid || '')),
-                        characteristic: (0, uuid_1.normalizeUuid)(String(ch.uuid)),
-                        data: Buffer.isBuffer(data) ? data.toString('hex') : '',
-                    });
-                };
-                ch.on('data', listener);
-                conn.listeners.set(key, listener);
+            if (p.passive) {
+                // Only listen: some devices notify without a CCCD to write.
+                this.addNotifyListener(conn, ch, key);
+                conn.passive.add(key);
+                return;
             }
+            conn.passive.delete(key);
+            this.addNotifyListener(conn, ch, key);
+            // Writes the CCCD; without one the device answers with an error.
             await withTimeout(Promise.resolve(ch.subscribeAsync()), OP_TIMEOUT_MS, `Subscribe timeout on ${key}`);
         });
     }
@@ -224,6 +254,9 @@ class GattProxy {
                 ch.removeListener('data', listener);
                 conn.listeners.delete(key);
             }
+            if (conn.passive.delete(key)) {
+                return; // no CCCD was written
+            }
             await withTimeout(Promise.resolve(ch.unsubscribeAsync()), OP_TIMEOUT_MS, `Unsubscribe timeout on ${key}`);
         });
     }
@@ -232,14 +265,47 @@ class GattProxy {
         if (!/^(?:[0-9a-fA-F]{2})*$/.test(hex)) {
             return Promise.reject(new Error('data must be a HEX string'));
         }
-        return this.op(owner, p, async (_conn, ch, key) => {
-            await withTimeout(Promise.resolve(ch.writeAsync(Buffer.from(hex, 'hex'), !!p.withoutResponse)), OP_TIMEOUT_MS, `Write timeout on ${key}`);
+        const data = Buffer.from(hex, 'hex');
+        return this.op(owner, p, async (conn, ch, key) => {
+            const max = conn.mtu - 3;
+            let timeoutMs = OP_TIMEOUT_MS;
+            if (data.length > max) {
+                if (p.withoutResponse) {
+                    // noble would send it as one oversized packet, which the
+                    // controller or the device drops or truncates.
+                    throw new Error(`${data.length} bytes do not fit into a write without response on ${key} (MTU ${conn.mtu}: max. ${max} bytes)`);
+                }
+                // A long write: one prepare-write round trip per part.
+                timeoutMs += Math.ceil(data.length / (conn.mtu - 5)) * 200;
+            }
+            await withTimeout(Promise.resolve(ch.writeAsync(data, !!p.withoutResponse)), timeoutMs, `Write timeout on ${key}`);
         });
     }
     read(owner, p) {
         return this.op(owner, p, async (_conn, ch, key) => {
             const data = await withTimeout(Promise.resolve(ch.readAsync()), OP_TIMEOUT_MS, `Read timeout on ${key}`);
             return Buffer.isBuffer(data) ? data.toString('hex') : '';
+        });
+    }
+    /** UUIDs of the descriptors of a characteristic. */
+    descriptors(owner, p) {
+        return this.op(owner, p, async (conn, ch, key) => [...(await this.discoverDescriptors(conn, ch, key)).keys()]);
+    }
+    readDescriptor(owner, p) {
+        return this.op(owner, p, async (conn, ch, key) => {
+            const d = await this.findDescriptor(conn, ch, key, p.descriptor);
+            const data = await withTimeout(Promise.resolve(d.readValueAsync()), OP_TIMEOUT_MS, `Read timeout on descriptor ${(0, uuid_1.normalizeUuid)(p.descriptor)} of ${key}`);
+            return Buffer.isBuffer(data) ? data.toString('hex') : '';
+        });
+    }
+    writeDescriptor(owner, p) {
+        const hex = String(p?.data ?? '');
+        if (!/^(?:[0-9a-fA-F]{2})*$/.test(hex)) {
+            return Promise.reject(new Error('data must be a HEX string'));
+        }
+        return this.op(owner, p, async (conn, ch, key) => {
+            const d = await this.findDescriptor(conn, ch, key, p.descriptor);
+            await withTimeout(Promise.resolve(d.writeValueAsync(Buffer.from(hex, 'hex'))), OP_TIMEOUT_MS, `Write timeout on descriptor ${(0, uuid_1.normalizeUuid)(p.descriptor)} of ${key}`);
         });
     }
     async disconnect(owner, connectionId) {
@@ -314,6 +380,88 @@ class GattProxy {
         }
         return conn;
     }
+    // Forward the notifications of a characteristic to the owner (once per characteristic).
+    addNotifyListener(conn, ch, key) {
+        if (conn.listeners.has(key)) {
+            return;
+        }
+        const listener = (data, isNotification) => {
+            // 'data' also fires for read responses — only forward notifications.
+            if (!isNotification || conn.closed) {
+                return;
+            }
+            this.host.send(conn.owner, 'gattNotify', {
+                connectionId: conn.id,
+                service: (0, uuid_1.normalizeUuid)(String(ch._serviceUuid || '')),
+                characteristic: (0, uuid_1.normalizeUuid)(String(ch.uuid)),
+                data: Buffer.isBuffer(data) ? data.toString('hex') : '',
+            });
+        };
+        ch.on('data', listener);
+        conn.listeners.set(key, listener);
+    }
+    // Discover the descriptors of a characteristic once per connection.
+    async discoverDescriptors(conn, ch, key) {
+        let map = conn.descriptors.get(key);
+        if (!map) {
+            const list = await withTimeout(Promise.resolve(ch.discoverDescriptorsAsync()), OP_TIMEOUT_MS, `Descriptor discovery timeout on ${key}`);
+            map = new Map();
+            for (const d of list || []) {
+                map.set((0, uuid_1.normalizeUuid)(String(d.uuid)), d);
+            }
+            conn.descriptors.set(key, map);
+        }
+        return map;
+    }
+    async findDescriptor(conn, ch, key, descriptor) {
+        const uuid = (0, uuid_1.normalizeUuid)(String(descriptor || ''));
+        if (!uuid) {
+            throw new Error('descriptor is required');
+        }
+        const d = (await this.discoverDescriptors(conn, ch, key)).get(uuid);
+        if (!d) {
+            throw new Error(`Descriptor ${uuid} not found on ${key} of ${conn.address}`);
+        }
+        return d;
+    }
+    // Run an operation; an ATT error response of the device for this
+    // characteristic fails it at once (otherwise noble only lets it time out).
+    withAttErrors(conn, ch, key, fn) {
+        const gatt = (0, noble_hci_patch_1.getHciGatt)(conn.peripheral);
+        if (!gatt) {
+            return fn();
+        }
+        const range = handleRange(gatt, ch);
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            const onAttError = (_address, info) => {
+                const ours = !range ||
+                    (info.handle >= range.start && info.handle <= range.end) ||
+                    // an execute write may name no handle
+                    info.requestOpcode === ATT_OP_EXECUTE_WRITE_REQ;
+                if (!ours || settled) {
+                    return;
+                }
+                settled = true;
+                gatt.removeListener('attError', onAttError);
+                reject(new Error(`${(0, noble_hci_patch_1.attErrorText)(info.code)} on ${key}`));
+            };
+            gatt.on('attError', onAttError);
+            fn().then(value => {
+                if (!settled) {
+                    settled = true;
+                    gatt.removeListener('attError', onAttError);
+                    resolve(value);
+                }
+            }, (e) => {
+                if (!settled) {
+                    settled = true;
+                    gatt.removeListener('attError', onAttError);
+                    reject(e instanceof Error ? e : new Error(String(e)));
+                }
+            });
+        });
+    }
     op(owner, p, fn) {
         let conn;
         try {
@@ -332,7 +480,7 @@ class GattProxy {
             if (conn.closed) {
                 return Promise.reject(new Error(`Connection ${conn.id} was closed`));
             }
-            return fn(conn, ch, key);
+            return this.withAttErrors(conn, ch, key, () => fn(conn, ch, key));
         };
         const result = conn.ops.then(run, run);
         conn.ops = result.catch(() => undefined);

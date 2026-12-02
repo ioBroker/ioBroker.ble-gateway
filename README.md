@@ -99,20 +99,34 @@ state turns false) or sends `unsubscribe {}`. Binary values are **HEX strings**,
 UUIDs may be short (`fff1`) or long. Every command answers `{ ok: true, … }` or
 `{ error: '…' }`.
 
-| Command           | Payload                                                          | Answer                                              |
-|-------------------|------------------------------------------------------------------|-----------------------------------------------------|
-| `gattConnect`     | `{ address, discoverTimeoutMs?, connectTimeoutMs? }`             | `{ ok, connectionId, address, characteristics[] }`  |
-| `gattSubscribe`   | `{ connectionId, characteristic, service? }`                     | `{ ok }`                                            |
-| `gattUnsubscribe` | `{ connectionId, characteristic, service? }`                     | `{ ok }`                                            |
-| `gattWrite`       | `{ connectionId, characteristic, service?, data, withoutResponse? }` | `{ ok }`                                        |
-| `gattRead`        | `{ connectionId, characteristic, service? }`                     | `{ ok, data }`                                      |
-| `gattDisconnect`  | `{ connectionId }`                                               | `{ ok }`                                            |
+| Command               | Payload                                                              | Answer                                                   |
+|-----------------------|----------------------------------------------------------------------|----------------------------------------------------------|
+| `gattConnect`         | `{ address, discoverTimeoutMs?, connectTimeoutMs?, mtu? }`           | `{ ok, connectionId, address, characteristics[], mtu }`  |
+| `gattSubscribe`       | `{ connectionId, characteristic, service?, passive? }`               | `{ ok }`                                                 |
+| `gattUnsubscribe`     | `{ connectionId, characteristic, service? }`                         | `{ ok }`                                                 |
+| `gattWrite`           | `{ connectionId, characteristic, service?, data, withoutResponse? }` | `{ ok }`                                                 |
+| `gattRead`            | `{ connectionId, characteristic, service? }`                         | `{ ok, data }`                                           |
+| `gattDescriptors`     | `{ connectionId, characteristic, service? }`                         | `{ ok, descriptors[] }`                                  |
+| `gattReadDescriptor`  | `{ connectionId, characteristic, service?, descriptor }`             | `{ ok, data }`                                           |
+| `gattWriteDescriptor` | `{ connectionId, characteristic, service?, descriptor, data }`       | `{ ok }`                                                 |
+| `gattDisconnect`      | `{ connectionId }`                                                   | `{ ok }`                                                 |
 
 - `gattConnect` waits until the device advertises (`discoverTimeoutMs`, default
   15 s), then connects (`connectTimeoutMs`, default 15 s) and discovers all
   services. `characteristics` lists `{ serviceUuid, uuid, properties }`.
   Allow about 45 s for the answer.
+- **MTU**: `mtu` (23…517) is the ATT MTU to request, default 256. The link gets
+  the smaller of it and the device's MTU; the answer's `mtu` reports the result.
+  A `gattWrite` with `withoutResponse` carries at most `mtu - 3` bytes (longer
+  data is refused); a longer write request is sent as a long write (prepared
+  writes). Gateways before 0.2.0 do not report `mtu`.
 - `service` is only needed when a characteristic UUID exists in several services.
+- `passive: true` only listens to the notifications of the characteristic,
+  without writing its CCCD — for devices that notify without one.
+- `gattDescriptors` lists the descriptor UUIDs of a characteristic (e.g.
+  `["2902", "2901"]`); `descriptor` may be short or long.
+- An error response of the device (e.g. *write not permitted*) fails the command
+  at once with `ATT error 0x03 (write not permitted) on …`, instead of a timeout.
 
 Pushed by the gateway to the owner (no answer expected):
 
@@ -160,15 +174,20 @@ class MyAdapter extends Adapter {
 GATT through the helper:
 
 ```ts
-const conn = await this.ble.gattConnect('aa:bb:cc:dd:ee:ff');
+const conn = await this.ble.gattConnect('aa:bb:cc:dd:ee:ff', { mtu: 333 });
 try {
+    this.log.debug(`MTU ${conn.mtu}`); // e.g. 247 if the device offers no more
     await conn.subscribe('fff1', data => this.log.info(`notify ${data.toString('hex')}`));
     await conn.write('fff2', Buffer.from('0102', 'hex'));
     const value = await conn.read('2a19');
+    const name = await conn.readDescriptor('fff1', '2901');
 } finally {
     await conn.disconnect();
 }
 ```
+
+`conn.subscribe(characteristic, onData, { service, passive })` also takes the
+service UUID as plain string, like before.
 
 ## States
 
@@ -190,6 +209,12 @@ try {
    Placeholder for the next version (at the beginning of the line):
    ### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+* (@GermanBluefox) GATT proxy: `gattConnect` accepts the MTU to request and reports the negotiated MTU, which is now the smaller of both sides (noble took the device's MTU, so larger writes were sent in one packet and long reads ended too early)
+* (@GermanBluefox) GATT proxy: new commands `gattDescriptors`, `gattReadDescriptor` and `gattWriteDescriptor`, and `gattSubscribe` with `passive` for devices that notify without a CCCD
+* (@GermanBluefox) GATT proxy: an error response of the device fails the command at once instead of after a timeout; an "Invalid PDU" response no longer blocks the connection, and a failed long write is cancelled instead of committing the parts already sent
+* (@GermanBluefox) 16-bit UUIDs below 0x1000 are reported with leading zeros (`00ff` instead of `ff`)
+
 ### 0.1.3 (2026-11-28)
 * (@GermanBluefox) The Bluetooth controller is registered as used with js-controller 8, so other adapters (e.g. bluetooth-player) leave it alone. Controllers that other instances use are marked in the list and give a warning
 

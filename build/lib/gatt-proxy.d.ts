@@ -1,4 +1,4 @@
-import type { GattCharPayload, GattConnectPayload, GattConnectResult, GattConnectionInfo, GattWritePayload } from '../types';
+import type { GattCharPayload, GattConnectPayload, GattConnectResult, GattConnectionInfo, GattDescriptorPayload, GattDescriptorWritePayload, GattSubscribePayload, GattWritePayload } from '../types';
 interface MinimalLogger {
     info(msg: string): void;
     warn(msg: string): void;
@@ -45,10 +45,14 @@ export declare class GattProxy {
     list(): GattConnectionInfo[];
     connect(owner: string, payload: GattConnectPayload): Promise<GattConnectResult>;
     private doConnect;
-    subscribe(owner: string, p: GattCharPayload): Promise<void>;
+    subscribe(owner: string, p: GattSubscribePayload): Promise<void>;
     unsubscribe(owner: string, p: GattCharPayload): Promise<void>;
     write(owner: string, p: GattWritePayload): Promise<void>;
     read(owner: string, p: GattCharPayload): Promise<string>;
+    /** UUIDs of the descriptors of a characteristic. */
+    descriptors(owner: string, p: GattCharPayload): Promise<string[]>;
+    readDescriptor(owner: string, p: GattDescriptorPayload): Promise<string>;
+    writeDescriptor(owner: string, p: GattDescriptorWritePayload): Promise<void>;
     disconnect(owner: string, connectionId: string): Promise<void>;
     /** Close every connection of an instance (it died or unsubscribed everything). */
     dropOwner(owner: string): Promise<number>;
@@ -57,6 +61,10 @@ export declare class GattProxy {
     private releaseScanNow;
     private releaseScanSoon;
     private getConn;
+    private addNotifyListener;
+    private discoverDescriptors;
+    private findDescriptor;
+    private withAttErrors;
     private op;
     private handleLinkLoss;
     private close;

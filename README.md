@@ -408,8 +408,10 @@ service UUID as plain string, like before.
    ### **WORK IN PROGRESS**
 -->
 ### **WORK IN PROGRESS**
-- (Voodoo2man) Added optional, verified service-specific GATT discovery on the local controller.
-- (Voodoo2man) Kept the connection indicator active during established GATT connections even without scanning.
+* (@Voodoo2man) Added optional, verified service-specific GATT discovery on the local controller.
+* (@Voodoo2man) Kept the connection indicator active during established GATT connections even without scanning.
+* (@GermanBluefox) The connection indicator turns green again when a lost Bluetooth controller is back; before, it stayed red until the next subscription
+* (@GermanBluefox) GATT discovery on the own controller no longer lists characteristics under a wrong service if the device answers with more than was asked for
 * (@SimonFischer04) The own controller delivers an advertisement and its scan response separately; before, the manufacturer data of the scan response replaced the one of the advertisement (e.g. the measurement of a Govee H5075). Subscribers without `minIntervalMs` get two to three times as many packets; set it if you do not need every one
 
 ### 0.5.0 (2026-12-26)

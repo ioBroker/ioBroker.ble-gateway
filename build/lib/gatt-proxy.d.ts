@@ -55,8 +55,8 @@ export declare class GattProxy {
     connect(owner: string, payload: GattConnectPayload): Promise<GattConnectResult>;
     private doConnect;
     /**
-     * The noble all-services helper overlaps per-service requests. Do not use it
-     * for an opted-in connection; discover one actual service and then its characteristics.
+     * Discover only the requested service and then its characteristics, instead of
+     * everything the device has, and check that the result is complete and unambiguous.
      */
     private discoverTargeted;
     subscribe(owner: string, p: GattSubscribePayload): Promise<void>;

@@ -45,7 +45,10 @@ export class BleScanner {
     private readonly noble: any;
     private readonly log: MinimalLogger;
     private readonly timers: AdapterTimers;
+    private readonly onScanningChange?: () => void;
     private scanning = false;
+    // What onScanningChange was last called for.
+    private reportedScanning = false;
     private wanted = false;
     private suspendCount = 0;
     // The last stop was a pause (suspend) — the next start is logged as "resumed".
@@ -59,10 +62,18 @@ export class BleScanner {
     private scanStartedAt = 0;
     private lastAdvAt = 0;
 
-    public constructor(noble: any, log: MinimalLogger, timers: AdapterTimers) {
+    /**
+     * @param noble noble instance
+     * @param log logger
+     * @param timers timers of the adapter
+     * @param onScanningChange called after the scan started or stopped for whatever reason, e.g. when it
+     * runs again after a power loss. Not called for a stop that the same step undoes (restart).
+     */
+    public constructor(noble: any, log: MinimalLogger, timers: AdapterTimers, onScanningChange?: () => void) {
         this.noble = noble;
         this.log = log;
         this.timers = timers;
+        this.onScanningChange = onScanningChange;
         if (typeof noble?.on === 'function') {
             // noble stops the scan by itself before every connect (and on some
             // controller errors) without telling us — bring it back if wanted.
@@ -73,6 +84,7 @@ export class BleScanner {
                 } else if (this.scanning) {
                     this.scanning = false;
                     this.detachDiscover();
+                    this.reportScanning();
                 }
             });
         }
@@ -146,15 +158,12 @@ export class BleScanner {
 
     /** Stop and start the running scan again (no-op if it is not running). */
     public restart(): Promise<void> {
-        const step = async (): Promise<void> => {
+        return this.enqueue(async () => {
             if (this.scanning) {
                 await this.doStop();
             }
             await this.sync();
-        };
-        const run = this.ops.then(step, step);
-        this.ops = run.catch(() => undefined);
-        return run;
+        });
     }
 
     /**
@@ -189,11 +198,21 @@ export class BleScanner {
     }
 
     private reconcile(): Promise<void> {
+        return this.enqueue(() => this.sync());
+    }
+
+    private enqueue(step: () => Promise<void>): Promise<void> {
         // Run after the previous step, whether it succeeded or failed.
-        const step = (): Promise<void> => this.sync();
-        const run = this.ops.then(step, step);
+        const run = this.ops.then(step, step).finally(() => this.reportScanning());
         this.ops = run.catch(() => undefined);
         return run;
+    }
+
+    private reportScanning(): void {
+        if (this.reportedScanning !== this.scanning) {
+            this.reportedScanning = this.scanning;
+            this.onScanningChange?.();
+        }
     }
 
     private async sync(): Promise<void> {

@@ -280,6 +280,48 @@ describe('suppliers in the adapter', () => {
         });
     });
 
+    // With the real scanner: it restarts the scan only after the adapter has handled the power state.
+    it('turns the connection indicator green again when a lost controller is back', async () => {
+        const noble = new EventEmitter();
+        noble._state = 'poweredOff';
+        noble.startScanningAsync = async () => {};
+        noble.stopScanningAsync = async () => {};
+        noble.withBindings = () => noble;
+        const setPower = async state => {
+            noble._state = state;
+            noble.emit('stateChange', state);
+            await new Promise(resolve => setTimeout(resolve, 10));
+        };
+        const noblePath = require.resolve('@stoprocent/noble');
+        const realNoble = require.cache[noblePath];
+        require.cache[noblePath] = { id: noblePath, loaded: true, exports: noble };
+        const connection = () => adapter.states.get(`${NS}.info.connection`);
+        try {
+            adapter.config.hciDevice = 'auto';
+            adapter.resolveController = async () => 0;
+            adapter.patchNoble = () => {};
+            const subscribed = subscribe('ble.0', { macs: [ADDRESS] });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            await setPower('poweredOn');
+            await subscribed;
+            expect(connection()).to.equal(true);
+            await setPower('poweredOff');
+            expect(connection()).to.equal(false);
+            await setPower('poweredOn');
+            expect(adapter.scanner.isScanning()).to.equal(true);
+            expect(connection()).to.equal(true);
+        } finally {
+            if (adapter.powerLossTimer) {
+                adapter.clearTimeout(adapter.powerLossTimer);
+            }
+            if (realNoble) {
+                require.cache[noblePath] = realNoble;
+            } else {
+                delete require.cache[noblePath];
+            }
+        }
+    });
+
     it('writes gateways.<id>.connected without "." and ":" in the id, and info.connection', async () => {
         await deliver('esphome.0', 'proxy-og', []);
         expect([...adapter.objects.keys()]).to.deep.equal([

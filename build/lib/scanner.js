@@ -20,7 +20,10 @@ class BleScanner {
     noble;
     log;
     timers;
+    onScanningChange;
     scanning = false;
+    // What onScanningChange was last called for.
+    reportedScanning = false;
     wanted = false;
     suspendCount = 0;
     // The last stop was a pause (suspend) — the next start is logged as "resumed".
@@ -33,10 +36,18 @@ class BleScanner {
     // For the watchdog: when the current scan started and when the last advertisement came.
     scanStartedAt = 0;
     lastAdvAt = 0;
-    constructor(noble, log, timers) {
+    /**
+     * @param noble noble instance
+     * @param log logger
+     * @param timers timers of the adapter
+     * @param onScanningChange called after the scan started or stopped for whatever reason, e.g. when it
+     * runs again after a power loss. Not called for a stop that the same step undoes (restart).
+     */
+    constructor(noble, log, timers, onScanningChange) {
         this.noble = noble;
         this.log = log;
         this.timers = timers;
+        this.onScanningChange = onScanningChange;
         if (typeof noble?.on === 'function') {
             // noble stops the scan by itself before every connect (and on some
             // controller errors) without telling us — bring it back if wanted.
@@ -48,6 +59,7 @@ class BleScanner {
                 else if (this.scanning) {
                     this.scanning = false;
                     this.detachDiscover();
+                    this.reportScanning();
                 }
             });
         }
@@ -116,15 +128,12 @@ class BleScanner {
     }
     /** Stop and start the running scan again (no-op if it is not running). */
     restart() {
-        const step = async () => {
+        return this.enqueue(async () => {
             if (this.scanning) {
                 await this.doStop();
             }
             await this.sync();
-        };
-        const run = this.ops.then(step, step);
-        this.ops = run.catch(() => undefined);
-        return run;
+        });
     }
     /**
      * Want continuous scanning. `allowDuplicates=true` so repeated advertisements
@@ -154,11 +163,19 @@ class BleScanner {
         return this.reconcile();
     }
     reconcile() {
+        return this.enqueue(() => this.sync());
+    }
+    enqueue(step) {
         // Run after the previous step, whether it succeeded or failed.
-        const step = () => this.sync();
-        const run = this.ops.then(step, step);
+        const run = this.ops.then(step, step).finally(() => this.reportScanning());
         this.ops = run.catch(() => undefined);
         return run;
+    }
+    reportScanning() {
+        if (this.reportedScanning !== this.scanning) {
+            this.reportedScanning = this.scanning;
+            this.onScanningChange?.();
+        }
     }
     async sync() {
         const shouldScan = this.wanted && this.suspendCount === 0;

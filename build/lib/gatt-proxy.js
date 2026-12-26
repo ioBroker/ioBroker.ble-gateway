@@ -259,8 +259,8 @@ class GattProxy {
         return { connectionId: id, address, characteristics, mtu: linkMtuValue };
     }
     /**
-     * The noble all-services helper overlaps per-service requests. Do not use it
-     * for an opted-in connection; discover one actual service and then its characteristics.
+     * Discover only the requested service and then its characteristics, instead of
+     * everything the device has, and check that the result is complete and unambiguous.
      */
     async discoverTargeted(peripheral, target, address) {
         const deadline = performance.now() + SERVICES_TIMEOUT_MS;

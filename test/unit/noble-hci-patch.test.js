@@ -148,6 +148,45 @@ describe('noble HCI patch', () => {
         expect(gatt._currentCommand).to.not.equal(null);
     });
 
+    describe('characteristics of a service', () => {
+        // Entry of a characteristic declaration: handle, properties, value handle, 16-bit UUID.
+        const entry = (handle, uuid) => {
+            const b = Buffer.alloc(7);
+            b.writeUInt16LE(handle, 0);
+            b[2] = 0x12;
+            b.writeUInt16LE(handle + 1, 3);
+            b.writeUInt16LE(uuid, 5);
+            return b.toString('hex');
+        };
+        function discover() {
+            const { gatt, acl, respond } = makeGatt(256);
+            gatt._services = { 1800: { uuid: '1800', startHandle: 1, endHandle: 5 } };
+            gatt._characteristics = {};
+            const found = [];
+            gatt.on('characteristicsDiscover', (_a, _s, list) => found.push(list.map(c => c.uuid)));
+            gatt.discoverCharacteristics('1800', []);
+            expect(acl.sent).to.deep.equal(['08010005000328']); // 0x0001…0x0005
+            return { gatt, acl, respond, found };
+        }
+
+        it('leaves out what a device returns beyond the requested handles', () => {
+            const { gatt, acl, respond, found } = discover();
+            respond(`0907${entry(2, 0x2a00)}${entry(0x11, 0xfff1)}${entry(0x14, 0xfff2)}`);
+            expect(acl.sent[1]).to.equal('08040005000328'); // goes on after 0x0003, not after 0x0015
+            respond(`0907${entry(0x11, 0xfff1)}${entry(0x14, 0xfff2)}`);
+            expect(found).to.deep.equal([['2a00']]);
+            expect(Object.keys(gatt._characteristics['1800'])).to.deep.equal(['2a00']);
+            expect(gatt._characteristics['1800']['2a00'].endHandle).to.equal(5);
+            expect(gatt._currentCommand).to.equal(null);
+        });
+
+        it('keeps everything a correct device returns', () => {
+            const { respond, found } = discover();
+            respond(`0907${entry(2, 0x2a00)}${entry(4, 0x2a01)}`); // value handle 5 = end of the service
+            expect(found).to.deep.equal([['2a00', '2a01']]);
+        });
+    });
+
     it('names ATT errors', () => {
         expect(attErrorText(0x0d)).to.equal('ATT error 0x0d (invalid attribute value length)');
         expect(attErrorText(0x80)).to.equal('ATT error 0x80 (application error)');

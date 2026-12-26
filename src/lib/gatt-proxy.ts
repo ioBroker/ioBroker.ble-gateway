@@ -381,8 +381,8 @@ export class GattProxy {
     }
 
     /**
-     * The noble all-services helper overlaps per-service requests. Do not use it
-     * for an opted-in connection; discover one actual service and then its characteristics.
+     * Discover only the requested service and then its characteristics, instead of
+     * everything the device has, and check that the result is complete and unambiguous.
      */
     private async discoverTargeted(peripheral: any, target: TargetedGattDiscovery, address: string): Promise<any[]> {
         const deadline = performance.now() + SERVICES_TIMEOUT_MS;

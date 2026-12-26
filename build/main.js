@@ -266,8 +266,13 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             findPeripheral: (address, timeoutMs) => this.findPeripheral(address, timeoutMs),
             suspendScan: () => this.scanner?.suspend() ?? Promise.resolve(),
             resumeScan: async () => {
-                await this.scanner?.resume();
-                await this.updateConnectionStatus().catch(() => undefined);
+                try {
+                    await this.scanner?.resume();
+                }
+                finally {
+                    // Also if the scan did not come back: the pause no longer counts as active.
+                    await this.updateConnectionStatus().catch(() => undefined);
+                }
             },
             send: (instance, command, message) => this.sendTo(instance, command, message),
             onChange: () => this.connectionsChanged(),
@@ -473,7 +478,9 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                 warn: m => this.log.warn(m),
                 error: m => this.log.error(m),
                 debug: m => this.log.debug(m),
-            }, this);
+            }, this, 
+            // The scan also stops and starts without a request, e.g. when a lost controller is back.
+            () => void this.updateConnectionStatus().catch(() => undefined));
             // Forget peripherals not seen for a while (random addresses rotate,
             // so the cache would otherwise grow forever).
             this.pruneTimer = this.setInterval(() => {

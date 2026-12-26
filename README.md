@@ -249,9 +249,10 @@ another one and goes out as well.
 **Several manufacturer data blocks**: some devices send more than one, a Govee
 H5075 its measurement and an iBeacon. Each block is delivered as a packet of its
 own in `manufacturerData`, with everything else the advertisement says (name,
-UUIDs, service data) in each of them. From the own controller noble hands out only
-one block, the last one: that of the scan response replaces that of the
-advertisement.
+UUIDs, service data) in each of them. The own controller reports an advertisement
+and its scan response one after the other for the same reason
+(`NOBLE_REPORT_ALL_HCI_EVENTS` of noble). Only if both blocks are in the
+advertisement itself, noble keeps just the last one.
 
 ## GATT proxy
 
@@ -409,6 +410,7 @@ service UUID as plain string, like before.
 ### **WORK IN PROGRESS**
 - (Voodoo2man) Added optional, verified service-specific GATT discovery on the local controller.
 - (Voodoo2man) Kept the connection indicator active during established GATT connections even without scanning.
+* (@SimonFischer04) The own controller delivers an advertisement and its scan response separately; before, the manufacturer data of the scan response replaced the one of the advertisement (e.g. the measurement of a Govee H5075). Subscribers without `minIntervalMs` get two to three times as many packets; set it if you do not need every one
 
 ### 0.5.0 (2026-12-26)
 * (GermanBluefox) `@stoprocent/bluetooth-hci-socket`, which is loaded directly to read the controller list, is declared as an optional dependency (#57)

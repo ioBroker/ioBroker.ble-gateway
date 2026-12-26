@@ -85,6 +85,18 @@ describe('RadioRegistry: GATT of a radio', () => {
 });
 
 describe('RadioGatt', () => {
+    it('rejects targeted discovery instead of silently ignoring selectors', async () => {
+        const t = setup();
+        let error;
+        try {
+            await t.gatt.connect('matter.0', t.radio, { address: DEVICE, serviceUuid: 'fff0' });
+        } catch (e) {
+            error = e;
+        }
+        expect(error?.message).to.match(/only on the local controller/);
+        expect(t.pushes).to.deep.equal([]);
+    });
+
     it('connects through the radio and reports like the GATT proxy', async () => {
         const t = setup();
         const result = await connected(t);

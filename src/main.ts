@@ -21,7 +21,7 @@ import type {
 import { BleScanner, type Advertisement } from './lib/scanner';
 import { readHciInfos } from './lib/hci-info';
 import type { AdapterTimers } from './lib/timers';
-import { GattProxy } from './lib/gatt-proxy';
+import { GattProxy, targetedGattDiscovery } from './lib/gatt-proxy';
 import { applyNobleHciPatch } from './lib/noble-hci-patch';
 import { SubscriptionTable } from './lib/subscription-table';
 import { normalizeUuid } from './lib/uuid';
@@ -90,7 +90,7 @@ function radioIdOf(stateId: string): string {
 
 // Commands a client may have to know about beforehand (`getStatus`): an older
 // gateway does not answer a command it does not know.
-const FEATURES = ['gattWriteAndSubscribe'];
+const FEATURES = ['gattWriteAndSubscribe', 'gattTargetedDiscovery'];
 
 const GATT_COMMANDS = new Set([
     'gattConnect',
@@ -1542,7 +1542,16 @@ class BleGatewayAdapter extends Adapter {
             .trim()
             .toLowerCase();
         const discoverMs = Math.min(parseInt(String(payload?.discoverTimeoutMs), 10) || 15000, 60000);
-        const radioId = await this.pickRadio(address, payload?.radio, discoverMs, !!payload?.writeAndSubscribe);
+        const target = targetedGattDiscovery(payload);
+        if (target && payload.radio !== undefined && payload.radio !== LOCAL_RADIO) {
+            throw new Error('Targeted GATT discovery is supported only on the local controller');
+        }
+        const radioId = await this.pickRadio(
+            address,
+            target ? LOCAL_RADIO : payload?.radio,
+            discoverMs,
+            !!payload?.writeAndSubscribe,
+        );
         if (radioId === LOCAL_RADIO) {
             const remote = this.radioGatt.ownerOf(address);
             if (remote) {

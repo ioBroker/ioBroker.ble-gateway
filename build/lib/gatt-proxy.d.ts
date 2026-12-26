@@ -30,6 +30,12 @@ export interface GattScanPauseTiming {
     /** Resume the scan after this long even while connections are open. */
     maxHoldMs: number;
 }
+interface TargetedGattDiscovery {
+    serviceUuid: string;
+    characteristicUuids: string[];
+}
+/** Validate optional discovery arguments before opening a link or choosing a radio. */
+export declare function targetedGattDiscovery(payload: GattConnectPayload): TargetedGattDiscovery | undefined;
 export declare class GattProxy {
     private readonly host;
     private readonly connections;
@@ -48,6 +54,11 @@ export declare class GattProxy {
     list(): GattConnectionInfo[];
     connect(owner: string, payload: GattConnectPayload): Promise<GattConnectResult>;
     private doConnect;
+    /**
+     * The noble all-services helper overlaps per-service requests. Do not use it
+     * for an opted-in connection; discover one actual service and then its characteristics.
+     */
+    private discoverTargeted;
     subscribe(owner: string, p: GattSubscribePayload): Promise<void>;
     unsubscribe(owner: string, p: GattCharPayload): Promise<void>;
     write(owner: string, p: GattWritePayload): Promise<void>;

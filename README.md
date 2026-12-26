@@ -263,7 +263,7 @@ UUIDs may be short (`fff1`) or long. Every command answers `{ ok: true, … }` o
 
 | Command               | Payload                                                              | Answer                                                   |
 |-----------------------|----------------------------------------------------------------------|----------------------------------------------------------|
-| `gattConnect`         | `{ address, discoverTimeoutMs?, connectTimeoutMs?, mtu?, radio?, writeAndSubscribe? }` | `{ ok, connectionId, address, characteristics[], mtu, radio }` |
+| `gattConnect`         | `{ address, discoverTimeoutMs?, connectTimeoutMs?, mtu?, radio?, writeAndSubscribe?, serviceUuid?, characteristicUuids? }` | `{ ok, connectionId, address, characteristics[], mtu, radio }` |
 | `gattSubscribe`       | `{ connectionId, characteristic, service?, passive? }`               | `{ ok }`                                                 |
 | `gattUnsubscribe`     | `{ connectionId, characteristic, service? }`                         | `{ ok }`                                                 |
 | `gattWrite`           | `{ connectionId, characteristic, service?, data, withoutResponse? }` | `{ ok }`                                                 |
@@ -278,6 +278,18 @@ UUIDs may be short (`fff1`) or long. Every command answers `{ ok: true, … }` o
   15 s), then connects (`connectTimeoutMs`, default 15 s) and discovers all
   services. `characteristics` lists `{ serviceUuid, uuid, properties }`.
   Allow about 45 s for the answer.
+- **Targeted discovery (local controller only):** `serviceUuid` limits discovery
+  to one actual service; optional `characteristicUuids` contains 1–32 unique
+  UUIDs required in that service. The gateway discovers that service and then
+  its characteristics sequentially. Incomplete results can be retried once
+  after a short settle delay within the existing 10 s service discovery budget.
+  Ambiguous, duplicate or incorrectly associated results reported by the
+  Bluetooth backend fail without returning a connection. UUIDs may be 16-bit
+  or full 128-bit UUIDs; the HCI backend also exposes raw duplicate services. With
+  these options the gateway uses its local controller; explicitly naming a
+  remote radio or having no local controller is an error. Without these
+  options, discovery and radio selection are unchanged. `getStatus.features`
+  reports `gattTargetedDiscovery` when this option is available.
 - **MTU**: `mtu` (23…517) is the ATT MTU to request, default 256. The link gets
   the smaller of it and the device's MTU; the answer's `mtu` reports the result.
   A `gattWrite` with `withoutResponse` carries at most `mtu - 3` bytes (longer
@@ -394,6 +406,9 @@ service UUID as plain string, like before.
    Placeholder for the next version (at the beginning of the line):
    ### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+- (Voodoo2man) Added optional, verified service-specific GATT discovery on the local controller.
+
 ### 0.5.0 (2026-12-26)
 * (GermanBluefox) `@stoprocent/bluetooth-hci-socket`, which is loaded directly to read the controller list, is declared as an optional dependency (#57)
 * (@SimonFischer04) Other adapters (e.g. for ESPHome Bluetooth proxies) can deliver the advertisements they receive with `gateway:advertisements`. Subscribers get them with `blePacket.radio` = `<instance>:<gatewayId>`. New states `gateways.<id>.connected`

@@ -279,6 +279,25 @@ describe('suppliers in the adapter', () => {
             expect(packets('ble.0').map(p => p.radio)).to.deep.equal(['esphome.0:a', 'esphome.0:a']);
         });
 
+        it('uses the local controller for targeted GATT discovery and rejects unsupported remote routing', async () => {
+            const target = { address: ADDRESS, serviceUuid: 'fff0', characteristicUuids: ['fff1'] };
+            expect((await message('ble.0', 'getStatus', {})).features).to.include('gattTargetedDiscovery');
+            expect((await message('ble.0', 'gattConnect', target)).error).to.match(/No Bluetooth controller/);
+            expect((await message('ble.0', 'gattConnect', { ...target, radio: 'tablet' })).error).to.match(/only on the local controller/);
+            adapter.config.hciDevice = 'auto';
+            let opened = 0;
+            adapter.openController = async () => { opened++; };
+            const calls = [];
+            adapter.gatt.connect = async (owner, payload) => {
+                calls.push({ owner, payload });
+                return { connectionId: 'targeted' };
+            };
+            const answer = await message('ble.0', 'gattConnect', target);
+            expect(opened).to.equal(1);
+            expect(calls).to.deep.equal([{ owner: 'ble.0', payload: target }]);
+            expect(answer).to.include({ ok: true, connectionId: 'targeted', radio: 'local' });
+        });
+
         it('are still awaited for a gattConnect when only a supplier hears the device', async () => {
             await deliver('esphome.0', 'a', [h5075(-50)]);
             const answer = await message('ble.0', 'gattConnect', { address: ADDRESS, discoverTimeoutMs: 20 });

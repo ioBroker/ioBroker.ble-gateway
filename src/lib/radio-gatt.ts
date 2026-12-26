@@ -230,6 +230,9 @@ export class RadioGatt {
         radio: RemoteRadio,
         payload: GattConnectPayload,
     ): Promise<GattConnectResult & { radio: string }> {
+        if (payload?.serviceUuid !== undefined || payload?.characteristicUuids !== undefined) {
+            throw new Error('Targeted GATT discovery is supported only on the local controller');
+        }
         const address = String(payload?.address || '')
             .trim()
             .toLowerCase();

@@ -32,7 +32,7 @@ function radioIdOf(stateId) {
 }
 // Commands a client may have to know about beforehand (`getStatus`): an older
 // gateway does not answer a command it does not know.
-const FEATURES = ['gattWriteAndSubscribe'];
+const FEATURES = ['gattWriteAndSubscribe', 'gattTargetedDiscovery'];
 const GATT_COMMANDS = new Set([
     'gattConnect',
     'gattSubscribe',
@@ -1375,7 +1375,11 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             .trim()
             .toLowerCase();
         const discoverMs = Math.min(parseInt(String(payload?.discoverTimeoutMs), 10) || 15000, 60000);
-        const radioId = await this.pickRadio(address, payload?.radio, discoverMs, !!payload?.writeAndSubscribe);
+        const target = (0, gatt_proxy_1.targetedGattDiscovery)(payload);
+        if (target && payload.radio !== undefined && payload.radio !== radios_1.LOCAL_RADIO) {
+            throw new Error('Targeted GATT discovery is supported only on the local controller');
+        }
+        const radioId = await this.pickRadio(address, target ? radios_1.LOCAL_RADIO : payload?.radio, discoverMs, !!payload?.writeAndSubscribe);
         if (radioId === radios_1.LOCAL_RADIO) {
             const remote = this.radioGatt.ownerOf(address);
             if (remote) {

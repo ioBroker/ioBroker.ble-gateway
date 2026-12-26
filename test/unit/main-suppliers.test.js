@@ -253,6 +253,55 @@ describe('suppliers in the adapter', () => {
         expect(connected('esphome_0_proxy-og')).to.equal(true);
     });
 
+    describe('own controller', () => {
+        const noblePath = require.resolve('@stoprocent/noble');
+        let realNoble;
+        let realEnv;
+
+        beforeEach(() => {
+            realNoble = require.cache[noblePath];
+            realEnv = process.env.NOBLE_REPORT_ALL_HCI_EVENTS;
+            delete process.env.NOBLE_REPORT_ALL_HCI_EVENTS;
+        });
+        afterEach(() => {
+            delete require.cache[noblePath];
+            if (realNoble) {
+                require.cache[noblePath] = realNoble;
+            }
+            delete process.env.NOBLE_REPORT_ALL_HCI_EVENTS;
+            if (realEnv !== undefined) {
+                process.env.NOBLE_REPORT_ALL_HCI_EVENTS = realEnv;
+            }
+        });
+
+        it('delivers the measurement of a Govee H5075 whose scan response is an iBeacon', async () => {
+            // noble's own code that turns the reports of the controller into advertisements
+            const Gap = require('@stoprocent/noble/lib/hci-socket/gap.js');
+            const gap = new Gap(new EventEmitter());
+            const noble = Object.assign(new EventEmitter(), {
+                _state: 'poweredOn',
+                startScanningAsync: async () => {},
+                stopScanningAsync: async () => {},
+            });
+            gap.on('discover', (_status, address, addressType, connectable, advertisement, rssi) =>
+                noble.emit('discover', { address, addressType, connectable, advertisement, rssi }),
+            );
+            require.cache[noblePath] = { id: noblePath, loaded: true, exports: { withBindings: () => noble } };
+            adapter.config.hciDevice = 0;
+            expect(
+                (await message('ble.0', 'subscribe', { subscriptionId: 's', filter: {}, minIntervalMs: 5000 })).ok,
+            ).to.equal(true);
+            for (let i = 0; i < 2; i++) {
+                gap.onHciLeAdvertisingReport(0, 0x00, ADDRESS, 'public', ad(0xff, GOVEE), -60);
+                gap.onHciLeAdvertisingReport(0, 0x04, ADDRESS, 'public', ad(0xff, IBEACON), -60);
+            }
+            expect(packets('ble.0').map(p => [p.radio, p.manufacturerData])).to.deep.equal([
+                ['local', GOVEE],
+                ['local', IBEACON],
+            ]);
+        });
+    });
+
     describe('remote radios (apps)', () => {
         it('follow the same rule: one packet, the signal of all receivers', async () => {
             await subscribe('ble.0', { macs: [ADDRESS] });

@@ -533,6 +533,11 @@ class BleGatewayAdapter extends Adapter {
         if (!this.noble) {
             const nobleModule = require('@stoprocent/noble');
             this.patchNoble();
+            // By default noble reports an advertisement together with its scan response, and the
+            // manufacturer data of the scan response replaces the one of the advertisement (Govee
+            // H5075: the iBeacon replaces the measurement). With this it reports both, one after the
+            // other. noble reads it at every report; a value the user has set stays.
+            process.env.NOBLE_REPORT_ALL_HCI_EVENTS ??= '1';
             // `deviceId` reaches noble's HCI layer directly; the NOBLE_HCI_DEVICE_ID
             // environment variable is only its fallback (and would not suit compact mode).
             this.noble = nobleModule.withBindings('hci', { deviceId: hciId });

@@ -228,11 +228,7 @@ class GattProxy {
     }
     unsubscribe(owner, p) {
         return this.op(owner, p, async (conn, ch, key) => {
-            const listener = conn.listeners.get(key);
-            if (listener) {
-                ch.removeListener('data', listener);
-                conn.listeners.delete(key);
-            }
+            this.removeNotifyListener(conn, ch, key);
             if (conn.passive.delete(key)) {
                 return; // no CCCD was written
             }
@@ -245,19 +241,51 @@ class GattProxy {
             return Promise.reject(new Error('data must be a HEX string'));
         }
         const data = Buffer.from(hex, 'hex');
-        return this.op(owner, p, async (conn, ch, key) => {
-            const max = conn.mtu - 3;
-            let timeoutMs = OP_TIMEOUT_MS;
-            if (data.length > max) {
-                if (p.withoutResponse) {
-                    // noble would send it as one oversized packet, which the
-                    // controller or the device drops or truncates.
-                    throw new Error(`${data.length} bytes do not fit into a write without response on ${key} (MTU ${conn.mtu}: max. ${max} bytes)`);
-                }
-                // A long write: one prepare-write round trip per part.
-                timeoutMs += Math.ceil(data.length / (conn.mtu - 5)) * 200;
+        return this.op(owner, p, (conn, ch, key) => this.writeValue(conn, ch, key, data, !!p.withoutResponse));
+    }
+    /**
+     * Write to one characteristic and, as soon as the device confirmed the write,
+     * subscribe to another one. It is one step of the connection's op chain, so
+     * neither another operation nor the message bus gets in between: the device
+     * answers a handshake request (Matter BTP: C1) by an indication (C2) that must
+     * not find the subscription missing.
+     */
+    writeAndSubscribe(owner, p) {
+        const hex = String(p?.data ?? '');
+        if (!/^(?:[0-9a-fA-F]{2})*$/.test(hex)) {
+            return Promise.reject(new Error('data must be a HEX string'));
+        }
+        const data = Buffer.from(hex, 'hex');
+        let conn;
+        let target;
+        let source;
+        try {
+            conn = this.getConn(owner, p?.connectionId);
+            // Both are checked before anything is written.
+            target = this.findChar(conn, p.characteristic, p.service);
+            if (!p.subscribeCharacteristic) {
+                throw new Error('subscribeCharacteristic is required');
             }
-            await this.withTimeout(Promise.resolve(ch.writeAsync(data, !!p.withoutResponse)), timeoutMs, `Write timeout on ${key}`);
+            source = this.findChar(conn, p.subscribeCharacteristic, p.subscribeService);
+        }
+        catch (e) {
+            return Promise.reject(e instanceof Error ? e : new Error(String(e)));
+        }
+        return this.enqueue(conn, async () => {
+            const known = conn.listeners.has(source.key);
+            // Listen before the write: noble drops a value nobody listens to.
+            this.addNotifyListener(conn, source.ch, source.key);
+            try {
+                await this.withAttErrors(conn, target.ch, target.key, () => this.writeValue(conn, target.ch, target.key, data, !!p.withoutResponse));
+                await this.withAttErrors(conn, source.ch, source.key, () => this.withTimeout(Promise.resolve(source.ch.subscribeAsync()), OP_TIMEOUT_MS, `Subscribe timeout on ${source.key}`));
+                conn.passive.delete(source.key);
+            }
+            catch (e) {
+                if (!known) {
+                    this.removeNotifyListener(conn, source.ch, source.key);
+                }
+                throw e;
+            }
         });
     }
     read(owner, p) {
@@ -400,6 +428,27 @@ class GattProxy {
         ch.on('data', listener);
         conn.listeners.set(key, listener);
     }
+    removeNotifyListener(conn, ch, key) {
+        const listener = conn.listeners.get(key);
+        if (listener) {
+            ch.removeListener('data', listener);
+            conn.listeners.delete(key);
+        }
+    }
+    async writeValue(conn, ch, key, data, withoutResponse) {
+        const max = conn.mtu - 3;
+        let timeoutMs = OP_TIMEOUT_MS;
+        if (data.length > max) {
+            if (withoutResponse) {
+                // noble would send it as one oversized packet, which the
+                // controller or the device drops or truncates.
+                throw new Error(`${data.length} bytes do not fit into a write without response on ${key} (MTU ${conn.mtu}: max. ${max} bytes)`);
+            }
+            // A long write: one prepare-write round trip per part.
+            timeoutMs += Math.ceil(data.length / (conn.mtu - 5)) * 200;
+        }
+        await this.withTimeout(Promise.resolve(ch.writeAsync(data, withoutResponse)), timeoutMs, `Write timeout on ${key}`);
+    }
     // Discover the descriptors of a characteristic once per connection.
     async discoverDescriptors(conn, ch, key) {
         let map = conn.descriptors.get(key);
@@ -464,24 +513,29 @@ class GattProxy {
     }
     op(owner, p, fn) {
         let conn;
+        let ref;
         try {
             conn = this.getConn(owner, p?.connectionId);
+            ref = this.findChar(conn, p.characteristic, p.service);
         }
         catch (e) {
             return Promise.reject(e instanceof Error ? e : new Error(String(e)));
         }
-        const uuid = (0, uuid_1.normalizeUuid)(String(p.characteristic || ''));
-        const key = p.service ? `${(0, uuid_1.normalizeUuid)(p.service)}/${uuid}` : uuid;
+        const { ch, key } = ref;
+        return this.enqueue(conn, () => this.withAttErrors(conn, ch, key, () => fn(conn, ch, key)));
+    }
+    findChar(conn, characteristic, service) {
+        const uuid = (0, uuid_1.normalizeUuid)(String(characteristic || ''));
+        const key = service ? `${(0, uuid_1.normalizeUuid)(service)}/${uuid}` : uuid;
         const ch = conn.chars.get(key);
         if (!ch) {
-            return Promise.reject(new Error(`Characteristic ${key} not found on ${conn.address}`));
+            throw new Error(`Characteristic ${key} not found on ${conn.address}`);
         }
-        const run = () => {
-            if (conn.closed) {
-                return Promise.reject(new Error(`Connection ${conn.id} was closed`));
-            }
-            return this.withAttErrors(conn, ch, key, () => fn(conn, ch, key));
-        };
+        return { ch, key };
+    }
+    // Run a step after everything queued on the connection before it.
+    enqueue(conn, step) {
+        const run = () => conn.closed ? Promise.reject(new Error(`Connection ${conn.id} was closed`)) : step();
         const result = conn.ops.then(run, run);
         conn.ops = result.catch(() => undefined);
         return result;

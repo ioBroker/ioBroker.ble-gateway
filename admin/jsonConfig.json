@@ -43,6 +43,16 @@
                     "lg": 12,
                     "xl": 12,
                     "text": "This gateway owns the Bluetooth controller and shares BLE advertisement packets with other adapters. No controller is opened until at least one adapter subscribes."
+                },
+                "_radios": {
+                    "newLine": true,
+                    "type": "staticText",
+                    "xs": 12,
+                    "sm": 12,
+                    "md": 12,
+                    "lg": 12,
+                    "xl": 12,
+                    "text": "Apps such as ioBroker.visu for Android can register as remote radios and deliver the advertisements they receive through the web adapter. Choose \"None\" to use only them, without a Bluetooth controller on this host."
                 }
             }
         },

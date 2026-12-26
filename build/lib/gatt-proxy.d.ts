@@ -1,5 +1,5 @@
 import type { AdapterTimers } from './timers';
-import type { GattCharPayload, GattConnectPayload, GattConnectResult, GattConnectionInfo, GattDescriptorPayload, GattDescriptorWritePayload, GattSubscribePayload, GattWritePayload } from '../types';
+import type { GattCharPayload, GattConnectPayload, GattConnectResult, GattConnectionInfo, GattDescriptorPayload, GattDescriptorWritePayload, GattSubscribePayload, GattWriteAndSubscribePayload, GattWritePayload } from '../types';
 interface MinimalLogger {
     info(msg: string): void;
     warn(msg: string): void;
@@ -51,6 +51,14 @@ export declare class GattProxy {
     subscribe(owner: string, p: GattSubscribePayload): Promise<void>;
     unsubscribe(owner: string, p: GattCharPayload): Promise<void>;
     write(owner: string, p: GattWritePayload): Promise<void>;
+    /**
+     * Write to one characteristic and, as soon as the device confirmed the write,
+     * subscribe to another one. It is one step of the connection's op chain, so
+     * neither another operation nor the message bus gets in between: the device
+     * answers a handshake request (Matter BTP: C1) by an indication (C2) that must
+     * not find the subscription missing.
+     */
+    writeAndSubscribe(owner: string, p: GattWriteAndSubscribePayload): Promise<void>;
     read(owner: string, p: GattCharPayload): Promise<string>;
     /** UUIDs of the descriptors of a characteristic. */
     descriptors(owner: string, p: GattCharPayload): Promise<string[]>;
@@ -66,10 +74,14 @@ export declare class GattProxy {
     private releaseScanSoon;
     private getConn;
     private addNotifyListener;
+    private removeNotifyListener;
+    private writeValue;
     private discoverDescriptors;
     private findDescriptor;
     private withAttErrors;
     private op;
+    private findChar;
+    private enqueue;
     private handleLinkLoss;
     private close;
     private cleanup;

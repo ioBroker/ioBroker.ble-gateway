@@ -70,11 +70,19 @@ export interface BleGatewayPacket {
     addressType: string;
     rssi: number;
     ts: number;
+    /**
+     * Who heard it: "local" (the gateway's own controller), the id of a remote radio, or
+     * "<instance>:<gatewayId>" for a receiver of another adapter, e.g. "esphome.0:proxy-og".
+     */
+    radio?: string;
+    /** All radios that recently heard the device, strongest first. A packet several of them heard is delivered once. */
+    receivers?: { radio: string; rssi: number; ts: number }[];
     /** Whether the device accepts connections (advertising type). */
     connectable?: boolean;
     localName?: string;
     txPowerLevel?: number;
     serviceUuids?: string[];
+    /** An advertisement with several manufacturer data blocks arrives as one packet per block. */
     manufacturerData?: Buffer;
     serviceData?: { uuid: string; data: Buffer }[];
 }
@@ -87,12 +95,58 @@ interface RawPacket {
     addressType: string;
     rssi: number;
     ts: number;
+    radio?: string;
+    receivers?: { radio: string; rssi: number; ts: number }[];
     connectable?: boolean;
     localName?: string;
     txPowerLevel?: number;
     serviceUuids?: string[];
-    manufacturerData?: string;
-    serviceData?: { uuid: string; data: string }[];
+    manufacturerData?: string | null;
+    serviceData?: { uuid: string; data: string }[] | null;
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+    return typeof v === 'object' && v !== null;
+}
+
+function isOptionalString(v: unknown): v is string | null | undefined {
+    return v === undefined || v === null || typeof v === 'string';
+}
+
+// Checks what decode() reads, so decode() can not throw. An empty id would make drop() unsubscribe everything.
+function isRawPacket(m: unknown): m is RawPacket {
+    return (
+        isObject(m) &&
+        typeof m.subscriptionId === 'string' &&
+        m.subscriptionId !== '' &&
+        typeof m.address === 'string' &&
+        isOptionalString(m.manufacturerData) &&
+        (m.serviceData === undefined ||
+            m.serviceData === null ||
+            (Array.isArray(m.serviceData) &&
+                m.serviceData.every(sd => isObject(sd) && typeof sd.uuid === 'string' && typeof sd.data === 'string')))
+    );
+}
+
+interface GattNotifyMessage {
+    connectionId: string;
+    service?: string | null;
+    characteristic: string;
+    data?: string | null;
+}
+
+function isGattNotify(m: unknown): m is GattNotifyMessage {
+    return (
+        isObject(m) &&
+        typeof m.connectionId === 'string' &&
+        typeof m.characteristic === 'string' &&
+        isOptionalString(m.service) &&
+        isOptionalString(m.data)
+    );
+}
+
+function isGattDisconnected(m: unknown): m is { connectionId: string; reason?: string | null } {
+    return isObject(m) && typeof m.connectionId === 'string' && isOptionalString(m.reason);
 }
 
 interface Entry {
@@ -119,6 +173,14 @@ export interface BleGattConnectOptions {
      * smaller of this and the device's MTU, see `BleGattConnection.mtu`.
      */
     mtu?: number;
+    /**
+     * Who connects (gateway 0.3.0): "local" for the gateway's own controller or the id of a
+     * remote radio. Without it the gateway keeps to its own controller where that hears the
+     * device, unless a radio hears it 10 dB louder, and takes a radio where it does not.
+     */
+    radio?: string;
+    /** The connection needs `writeAndSubscribe()`: radios whose app does not offer it are passed over (gateway 0.4.0). */
+    writeAndSubscribe?: boolean;
 }
 
 export interface BleGattSubscribeOptions {
@@ -156,12 +218,16 @@ function normalizeUuid(u: string): string {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 10000;
+// Two operations of 5 s each on the gateway, plus the way.
+const WRITE_AND_SUBSCRIBE_TIMEOUT_MS = 13000;
 // The gateway may wait up to 15 s for the controller to power on before it answers a subscribe.
 const SUBSCRIBE_TIMEOUT_MS = 20000;
 // Delay after the gateway's `alive` turned true, so it can finish its start-up first.
 const RESUBSCRIBE_DELAY_MS = 2000;
 // Delay before a subscribe that got no answer is sent again.
 const RETRY_DELAY_MS = 10000;
+// A removed subscription the gateway still sends packets for is unsubscribed again at most this often.
+const REPEAT_UNSUBSCRIBE_MS = 30000;
 
 /** Rejection of `request()` when the gateway did not answer in time. */
 export class BleGatewayTimeoutError extends Error {}
@@ -176,6 +242,8 @@ export class BleGattConnection {
      * `mtu - 3` bytes. 23 if the gateway is older than 0.2.0 and did not report it.
      */
     public readonly mtu: number;
+    /** Who connected: "local" (the gateway's own controller) or the id of a remote radio. */
+    public readonly radio: string;
     private readonly client: BleGatewayClient;
     private readonly notifyHandlers = new Map<string, (data: Buffer) => void>();
     private readonly disconnectHandlers: ((reason: string) => void)[] = [];
@@ -188,8 +256,10 @@ export class BleGattConnection {
         address: string,
         characteristics: BleGattCharacteristic[],
         mtu = 23,
+        radio = 'local',
     ) {
         this.client = client;
+        this.radio = radio;
         this.id = id;
         this.address = address;
         this.characteristics = characteristics;
@@ -239,6 +309,49 @@ export class BleGattConnection {
             data: data.toString('hex'),
             withoutResponse,
         });
+    }
+
+    /**
+     * Write a value (write request) and, as soon as the device confirmed it, enable
+     * notifications of another characteristic - in one step on the gateway, with no way
+     * over the message bus in between (gateway 0.4.0). For handshakes whose answer comes
+     * as a notification, such as Matter's BTP. `onData` is in place before anything is
+     * sent, so it can be called before this resolves.
+     */
+    public async writeAndSubscribe(
+        characteristic: string,
+        data: Buffer,
+        subscribeCharacteristic: string,
+        onData: (data: Buffer) => void,
+        options: { service?: string; subscribeService?: string; withoutResponse?: boolean } = {},
+    ): Promise<void> {
+        const key = this.key(subscribeCharacteristic, options.subscribeService);
+        const previous = this.notifyHandlers.get(key);
+        this.notifyHandlers.set(key, onData);
+        try {
+            await this.client.request(
+                'gattWriteAndSubscribe',
+                {
+                    connectionId: this.id,
+                    characteristic,
+                    service: options.service,
+                    data: data.toString('hex'),
+                    withoutResponse: !!options.withoutResponse,
+                    subscribeCharacteristic,
+                    subscribeService: options.subscribeService,
+                },
+                WRITE_AND_SUBSCRIBE_TIMEOUT_MS,
+            );
+        } catch (e) {
+            if (this.notifyHandlers.get(key) === onData) {
+                if (previous) {
+                    this.notifyHandlers.set(key, previous);
+                } else {
+                    this.notifyHandlers.delete(key);
+                }
+            }
+            throw e;
+        }
     }
 
     public async read(characteristic: string, service?: string): Promise<Buffer> {
@@ -343,6 +456,11 @@ export class BleGatewayClient {
     private readonly gattConnections = new Map<string, BleGattConnection>();
     // subscription ids waiting to be (re)sent to the gateway
     private readonly pending = new Set<string>();
+    // removed subscription id -> when the gateway was last told to drop it (performance.now())
+    private readonly droppedAt = new Map<string, number>();
+    // subscription id -> the newest subscribe request for it, so the answer to an older one is ignored
+    private readonly latestSubscribe = new Map<string, number>();
+    private subscribeRequests = 0;
     private flushTimer: ioBroker.Timeout | undefined;
     private watching: Promise<void> | null = null;
     private aliveKnown = false;
@@ -373,6 +491,15 @@ export class BleGatewayClient {
     }
 
     /**
+     * Watch the gateway without subscribing to anything (`handleStateChange()` keeps
+     * `isGatewayAlive()` up to date from then on). Resolves with whether it is running.
+     */
+    public async watch(): Promise<boolean> {
+        await this.ensureWatching();
+        return this.gatewayAlive;
+    }
+
+    /**
      * Register (or replace) a subscription and start receiving packets.
      * If the gateway is not running, the subscription is sent as soon as it starts.
      * Re-subscribes automatically if the gateway restarts.
@@ -384,6 +511,7 @@ export class BleGatewayClient {
         minIntervalMs?: number,
     ): Promise<void> {
         this.entries.set(subscriptionId, { filter, minIntervalMs, handler: onPacket });
+        this.droppedAt.delete(subscriptionId);
         await this.ensureWatching();
         if (!this.gatewayAlive) {
             this.adapter.log.warn(
@@ -425,6 +553,7 @@ export class BleGatewayClient {
             address: string;
             characteristics: BleGattCharacteristic[];
             mtu?: number;
+            radio?: string;
         }>(
             'gattConnect',
             {
@@ -432,11 +561,20 @@ export class BleGatewayClient {
                 discoverTimeoutMs,
                 connectTimeoutMs,
                 ...(opts.mtu ? { mtu: opts.mtu } : {}),
+                ...(opts.radio ? { radio: opts.radio } : {}),
+                ...(opts.writeAndSubscribe ? { writeAndSubscribe: true } : {}),
             },
             // discovery + link + service discovery (10 s on the gateway) + margin
             discoverTimeoutMs + connectTimeoutMs + 15000,
         );
-        const conn = new BleGattConnection(this, r.connectionId, r.address, r.characteristics || [], r.mtu || 23);
+        const conn = new BleGattConnection(
+            this,
+            r.connectionId,
+            r.address,
+            r.characteristics || [],
+            r.mtu || 23,
+            r.radio || 'local',
+        );
         this.gattConnections.set(conn.id, conn);
         return conn;
     }
@@ -452,14 +590,17 @@ export class BleGatewayClient {
     ): Promise<T> {
         return new Promise<T>((resolve, reject) => {
             let settled = false;
-            const timer = this.adapter.setTimeout(() => {
+            const onTimeout = (): void => {
                 if (!settled) {
                     settled = true;
                     reject(
                         new BleGatewayTimeoutError(`${this.gateway} did not answer ${command} within ${timeoutMs} ms`),
                     );
                 }
-            }, timeoutMs);
+            };
+            // destroy() mostly runs in "unload", where an adapter sets no timers any more. The timeout of
+            // sendTo below ends the request then.
+            const timer = this.destroyed ? undefined : this.adapter.setTimeout(onTimeout, timeoutMs);
             this.adapter.sendTo(
                 this.gateway,
                 command,
@@ -496,28 +637,38 @@ export class BleGatewayClient {
         }
         switch (obj.command) {
             case 'blePacket': {
-                const raw = obj.message as RawPacket;
+                const raw: unknown = obj.message;
+                if (!isRawPacket(raw)) {
+                    this.logInvalid(obj);
+                    return true;
+                }
                 const entry = this.entries.get(raw.subscriptionId);
                 if (entry) {
                     entry.handler(this.decode(raw));
+                } else if (this.gatewayAlive && !this.destroyed && !this.droppedRecently(raw.subscriptionId)) {
+                    // The gateway sends packets for a subscription this client no longer has
+                    void this.drop(raw.subscriptionId);
                 }
                 return true; // ours by command, even without a live handler
             }
             case 'gattNotify': {
-                const m = obj.message as {
-                    connectionId: string;
-                    service: string;
-                    characteristic: string;
-                    data: string;
-                };
+                const m: unknown = obj.message;
+                if (!isGattNotify(m)) {
+                    this.logInvalid(obj);
+                    return true;
+                }
                 this.gattConnections
-                    .get(m?.connectionId)
+                    .get(m.connectionId)
                     ?.dispatchNotify(m.characteristic, m.service || '', Buffer.from(m.data || '', 'hex'));
                 return true;
             }
             case 'gattDisconnected': {
-                const m = obj.message as { connectionId: string; reason?: string };
-                const conn = this.gattConnections.get(m?.connectionId);
+                const m: unknown = obj.message;
+                if (!isGattDisconnected(m)) {
+                    this.logInvalid(obj);
+                    return true;
+                }
+                const conn = this.gattConnections.get(m.connectionId);
                 if (conn) {
                     this.gattConnections.delete(conn.id);
                     conn.dispatchDisconnect(m.reason || 'unknown');
@@ -646,6 +797,8 @@ export class BleGatewayClient {
         if (!entry) {
             return;
         }
+        const request = ++this.subscribeRequests;
+        this.latestSubscribe.set(subscriptionId, request);
         let error: unknown = null;
         try {
             await this.request(
@@ -656,8 +809,19 @@ export class BleGatewayClient {
         } catch (e) {
             error = e;
         }
+        const newest = this.latestSubscribe.get(subscriptionId) === request;
+        if (newest) {
+            this.latestSubscribe.delete(subscriptionId);
+        }
         if (this.destroyed || this.entries.get(subscriptionId) !== entry) {
+            // The gateway may register a subscription after the unsubscribe for it arrived
+            if (!error && !this.destroyed && !this.entries.has(subscriptionId) && this.gatewayAlive) {
+                await this.drop(subscriptionId);
+            }
             return; // unsubscribed or replaced meanwhile
+        }
+        if (!newest) {
+            return; // a newer subscribe for this id reports for both
         }
         if (!error) {
             this.setConnected(true);
@@ -676,6 +840,29 @@ export class BleGatewayClient {
         }
     }
 
+    /** Tells the gateway to drop a subscription this client removed. */
+    private async drop(subscriptionId: string): Promise<void> {
+        const now = performance.now();
+        for (const [id, at] of this.droppedAt) {
+            if (now - at < REPEAT_UNSUBSCRIBE_MS) {
+                break; // in order of time
+            }
+            this.droppedAt.delete(id);
+        }
+        this.droppedAt.delete(subscriptionId);
+        this.droppedAt.set(subscriptionId, now);
+        await this.send('unsubscribe', { subscriptionId });
+    }
+
+    private droppedRecently(subscriptionId: string): boolean {
+        const at = this.droppedAt.get(subscriptionId);
+        return at !== undefined && performance.now() - at < REPEAT_UNSUBSCRIBE_MS;
+    }
+
+    private logInvalid(obj: ioBroker.Message): void {
+        this.adapter.log.debug(`${this.gateway} sent an invalid ${obj.command}: ${JSON.stringify(obj.message)}`);
+    }
+
     // Fire a command and wait for the answer, but never hang (gateway may be down).
     private async send(command: string, message: unknown): Promise<void> {
         try {
@@ -692,6 +879,7 @@ export class BleGatewayClient {
             addressType: raw.addressType,
             rssi: raw.rssi,
             ts: raw.ts,
+            radio: raw.radio,
             connectable: raw.connectable,
             localName: raw.localName,
             txPowerLevel: raw.txPowerLevel,
@@ -699,6 +887,9 @@ export class BleGatewayClient {
         };
         if (raw.manufacturerData) {
             out.manufacturerData = Buffer.from(raw.manufacturerData, 'hex');
+        }
+        if (raw.receivers) {
+            out.receivers = raw.receivers;
         }
         if (raw.serviceData) {
             out.serviceData = raw.serviceData.map(sd => ({ uuid: sd.uuid, data: Buffer.from(sd.data, 'hex') }));

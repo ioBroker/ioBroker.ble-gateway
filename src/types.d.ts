@@ -4,7 +4,8 @@
 export interface BleGatewayAdapterConfig {
     /**
      * HCI device selector. Either a controller MAC (BD_ADDR, e.g. "AA:BB:CC:DD:EE:FF") —
-     * stable across reboots — or a numeric hciX index for legacy configs.
+     * stable across reboots — or a numeric hciX index for legacy configs, or "none":
+     * no controller of its own, only remote radios.
      */
     hciDevice: number | string;
     /** Duration (ms) of the one-shot diagnostic scan triggered from the admin UI. */
@@ -39,15 +40,40 @@ export interface BlePacket {
     rssi: number;
     /** Date.now() when the gateway received the advertisement. */
     ts: number;
+    /**
+     * Which radio heard it: "local" for the gateway's own controller, otherwise
+     * the id of a remote radio (an app that registered as one) or
+     * "<instance>:<gatewayId>" for a receiver of another adapter, e.g.
+     * "esphome.0:proxy-og". Gateways before 0.3.0 do not send it.
+     */
+    radio?: string;
+    /**
+     * Every radio that heard the device in the last 30 s with the signal it
+     * measured last, strongest first. A packet several radios heard is delivered
+     * once, so this is where the signal of the others is.
+     */
+    receivers?: BleReceiver[];
     /** Whether the device accepts connections (advertising type). */
     connectable?: boolean;
     localName?: string;
     txPowerLevel?: number;
     serviceUuids?: string[];
-    /** HEX string of the raw manufacturer data, or undefined if none. */
+    /**
+     * HEX string of the raw manufacturer data, or undefined if none. An advertisement with
+     * several manufacturer data blocks is delivered as one packet per block.
+     */
     manufacturerData?: string;
     /** Service data entries, each `data` field is a HEX string. */
     serviceData?: { uuid: string; data: string }[];
+}
+
+/** A radio that heard a device, see `BlePacket.receivers`. */
+export interface BleReceiver {
+    /** As in `BlePacket.radio`. */
+    radio: string;
+    rssi: number;
+    /** Date.now() when it last heard the device. */
+    ts: number;
 }
 
 /** Payload of a `subscribe` message (subscriber → gateway). */
@@ -55,7 +81,10 @@ export interface SubscribePayload {
     /** Unique id per subscriber. Re-using an id replaces the previous subscription. */
     subscriptionId: string;
     filter: BleFilter;
-    /** Minimum delay (ms) between two packets for the same address on this subscription. 0 = deliver all. */
+    /**
+     * Minimum delay (ms) between two packets with the same address and manufacturer company id on
+     * this subscription. 0 = deliver all.
+     */
     minIntervalMs?: number;
 }
 
@@ -63,6 +92,30 @@ export interface SubscribePayload {
 export interface UnsubscribePayload {
     subscriptionId?: string;
 }
+
+/** Payload of `gateway:advertisements`: what a receiver of another adapter heard. */
+export interface GatewayAdvertisementsPayload {
+    /** The receiver within the sending instance: 1 to 64 letters, digits, "_", "-" or ".". */
+    gatewayId: string;
+    /** At most 500. Empty: nothing heard, but still there. */
+    items: {
+        /** MAC address, e.g. "a4:c1:38:12:34:56". */
+        address: string;
+        /** Default "unknown". */
+        addressType?: 'public' | 'random' | 'unknown';
+        /** Signal strength in dBm. */
+        rssi: number;
+        /** The raw AD structures in base64, optionally followed by those of the scan response. */
+        data: string;
+        /** Whether the device accepts connections, if known. */
+        connectable?: boolean;
+    }[];
+}
+
+/** Answer of `gateway:advertisements`. `rejected` items were invalid and skipped. */
+export type GatewayAdvertisementsAnswer =
+    | { ok: true; accepted: number; rejected: number }
+    | { error: string; code: 'INVALID_PAYLOAD' };
 
 // ---- GATT proxy -------------------------------------------------------------
 // Binary values travel as HEX strings, UUIDs in short/normalized form ("fff1").
@@ -80,6 +133,18 @@ export interface GattConnectPayload {
      * this and the device's MTU; `mtu` of the answer reports it.
      */
     mtu?: number;
+    /**
+     * Who connects: "local" (the gateway's own controller) or the id of a
+     * remote radio. Without it the gateway keeps to its own controller where
+     * that heard the device in the last 30 s, unless a radio heard it at least
+     * 10 dB louder, and takes the loudest radio where it did not.
+     */
+    radio?: string;
+    /**
+     * The connection needs `gattWriteAndSubscribe`: remote radios whose app
+     * does not offer it are passed over (refused if named in `radio`).
+     */
+    writeAndSubscribe?: boolean;
 }
 
 export interface GattCharacteristicInfo {
@@ -93,6 +158,8 @@ export interface GattCharacteristicInfo {
 export interface GattConnectResult {
     connectionId: string;
     address: string;
+    /** Who connected: "local" or the id of a remote radio. */
+    radio?: string;
     characteristics: GattCharacteristicInfo[];
     /**
      * Negotiated ATT MTU of the link. A write command (`withoutResponse`) carries
@@ -139,6 +206,19 @@ export interface GattWritePayload extends GattCharPayload {
     withoutResponse?: boolean;
 }
 
+/**
+ * Payload of `gattWriteAndSubscribe`: write to `characteristic`, wait for the
+ * write response, then enable notifications or indications on
+ * `subscribeCharacteristic` - as one operation next to the radio, with no way
+ * over the message bus in between. Handshakes such as Matter's BTP need that.
+ */
+export interface GattWriteAndSubscribePayload extends GattWritePayload {
+    /** Characteristic to subscribe to, short or long form. */
+    subscribeCharacteristic: string;
+    /** Its service - only needed when the UUID exists in several services. */
+    subscribeService?: string;
+}
+
 /** Payload of `gattDisconnect`. */
 export interface GattDisconnectPayload {
     connectionId: string;
@@ -166,6 +246,8 @@ export interface GattConnectionInfo {
     owner: string;
     address: string;
     since: number;
+    /** "local" or the id of a remote radio. */
+    radio?: string;
 }
 
 /** Info about the active HCI controller, returned on subscribe/getStatus. */
@@ -182,6 +264,6 @@ export interface Subscription {
     subscriptionId: string;
     filter: BleFilter;
     minIntervalMs: number;
-    /** Last delivery timestamp per lowercased address, for throttling. */
+    /** Last delivery timestamp per lowercased address and manufacturer company id, for throttling. */
     lastSent: Map<string, number>;
 }

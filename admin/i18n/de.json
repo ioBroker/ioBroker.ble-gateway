@@ -9,5 +9,7 @@
     "Scan for BLE devices": "Nach BLE-Geräten suchen",
     "Runs a one-shot BLE scan via the configured controller and lists nearby devices. Does not change subscriptions.": "Startet einen einmaligen BLE-Scan über den konfigurierten Controller und listet Geräte in der Nähe auf. Die Anmeldungen bleiben unverändert.",
     "Show status": "Status anzeigen",
-    "Shows the current controller state and active subscriptions.": "Zeigt den aktuellen Zustand des Controllers und die aktiven Anmeldungen."
+    "Shows the current controller state and active subscriptions.": "Zeigt den aktuellen Zustand des Controllers und die aktiven Anmeldungen.",
+    "None - only remote radios (apps)": "Keiner - nur entfernte Funkstellen (Apps)",
+    "Apps such as ioBroker.visu for Android can register as remote radios and deliver the advertisements they receive through the web adapter. Choose \"None\" to use only them, without a Bluetooth controller on this host.": "Apps wie ioBroker.visu für Android können sich als entfernte Funkstellen anmelden und die empfangenen Advertisements über den Web-Adapter liefern. Mit „Keiner“ werden nur sie genutzt, ohne Bluetooth-Controller auf diesem Host."
 }

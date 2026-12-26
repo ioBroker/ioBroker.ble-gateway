@@ -9,5 +9,7 @@
     "Scan for BLE devices": "搜索 BLE 设备",
     "Runs a one-shot BLE scan via the configured controller and lists nearby devices. Does not change subscriptions.": "通过已配置的控制器执行一次性 BLE 扫描，并列出附近的设备。不会更改订阅。",
     "Show status": "显示状态",
-    "Shows the current controller state and active subscriptions.": "显示控制器的当前状态和活动订阅。"
+    "Shows the current controller state and active subscriptions.": "显示控制器的当前状态和活动订阅。",
+    "None - only remote radios (apps)": "无 - 仅远程无线电（应用）",
+    "Apps such as ioBroker.visu for Android can register as remote radios and deliver the advertisements they receive through the web adapter. Choose \"None\" to use only them, without a Bluetooth controller on this host.": "诸如 Android 版 ioBroker.visu 之类的应用可以注册为远程无线电，并通过 Web 适配器传送它们接收到的广播。选择“无”可仅使用它们，而无需此主机上的蓝牙控制器。"
 }

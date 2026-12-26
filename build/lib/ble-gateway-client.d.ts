@@ -11,11 +11,23 @@ export interface BleGatewayPacket {
     addressType: string;
     rssi: number;
     ts: number;
+    /**
+     * Who heard it: "local" (the gateway's own controller), the id of a remote radio, or
+     * "<instance>:<gatewayId>" for a receiver of another adapter, e.g. "esphome.0:proxy-og".
+     */
+    radio?: string;
+    /** All radios that recently heard the device, strongest first. A packet several of them heard is delivered once. */
+    receivers?: {
+        radio: string;
+        rssi: number;
+        ts: number;
+    }[];
     /** Whether the device accepts connections (advertising type). */
     connectable?: boolean;
     localName?: string;
     txPowerLevel?: number;
     serviceUuids?: string[];
+    /** An advertisement with several manufacturer data blocks arrives as one packet per block. */
     manufacturerData?: Buffer;
     serviceData?: {
         uuid: string;
@@ -40,6 +52,14 @@ export interface BleGattConnectOptions {
      * smaller of this and the device's MTU, see `BleGattConnection.mtu`.
      */
     mtu?: number;
+    /**
+     * Who connects (gateway 0.3.0): "local" for the gateway's own controller or the id of a
+     * remote radio. Without it the gateway keeps to its own controller where that hears the
+     * device, unless a radio hears it 10 dB louder, and takes a radio where it does not.
+     */
+    radio?: string;
+    /** The connection needs `writeAndSubscribe()`: radios whose app does not offer it are passed over (gateway 0.4.0). */
+    writeAndSubscribe?: boolean;
 }
 export interface BleGattSubscribeOptions {
     /** Service UUID — only needed when the characteristic UUID exists in several services. */
@@ -78,11 +98,13 @@ export declare class BleGattConnection {
      * `mtu - 3` bytes. 23 if the gateway is older than 0.2.0 and did not report it.
      */
     readonly mtu: number;
+    /** Who connected: "local" (the gateway's own controller) or the id of a remote radio. */
+    readonly radio: string;
     private readonly client;
     private readonly notifyHandlers;
     private readonly disconnectHandlers;
     private closed;
-    constructor(client: BleGatewayClient, id: string, address: string, characteristics: BleGattCharacteristic[], mtu?: number);
+    constructor(client: BleGatewayClient, id: string, address: string, characteristics: BleGattCharacteristic[], mtu?: number, radio?: string);
     isOpen(): boolean;
     /** Find a characteristic by UUID (short or long form). */
     findCharacteristic(uuid: string): BleGattCharacteristic | undefined;
@@ -94,6 +116,18 @@ export declare class BleGattConnection {
     unsubscribe(characteristic: string, service?: string): Promise<void>;
     /** Write a value. `withoutResponse` = write command instead of write request. */
     write(characteristic: string, data: Buffer, withoutResponse?: boolean, service?: string): Promise<void>;
+    /**
+     * Write a value (write request) and, as soon as the device confirmed it, enable
+     * notifications of another characteristic - in one step on the gateway, with no way
+     * over the message bus in between (gateway 0.4.0). For handshakes whose answer comes
+     * as a notification, such as Matter's BTP. `onData` is in place before anything is
+     * sent, so it can be called before this resolves.
+     */
+    writeAndSubscribe(characteristic: string, data: Buffer, subscribeCharacteristic: string, onData: (data: Buffer) => void, options?: {
+        service?: string;
+        subscribeService?: string;
+        withoutResponse?: boolean;
+    }): Promise<void>;
     read(characteristic: string, service?: string): Promise<Buffer>;
     /** UUIDs of the descriptors of a characteristic (gateway ≥ 0.2.0). */
     descriptors(characteristic: string, service?: string): Promise<string[]>;
@@ -117,6 +151,9 @@ export declare class BleGatewayClient {
     private readonly entries;
     private readonly gattConnections;
     private readonly pending;
+    private readonly droppedAt;
+    private readonly latestSubscribe;
+    private subscribeRequests;
     private flushTimer;
     private watching;
     private aliveKnown;
@@ -132,6 +169,11 @@ export declare class BleGatewayClient {
     constructor(adapter: AdapterLike, gatewayInstance?: string, onConnectionChange?: (connected: boolean) => void);
     /** True while the gateway instance is running (its `alive` state is true). */
     isGatewayAlive(): boolean;
+    /**
+     * Watch the gateway without subscribing to anything (`handleStateChange()` keeps
+     * `isGatewayAlive()` up to date from then on). Resolves with whether it is running.
+     */
+    watch(): Promise<boolean>;
     /**
      * Register (or replace) a subscription and start receiving packets.
      * If the gateway is not running, the subscription is sent as soon as it starts.
@@ -168,6 +210,10 @@ export declare class BleGatewayClient {
     /** Send the given subscriptions after `delayMs` (joins an already scheduled send). */
     private queueSubscribe;
     private sendSubscribe;
+    /** Tells the gateway to drop a subscription this client removed. */
+    private drop;
+    private droppedRecently;
+    private logInvalid;
     private send;
     private decode;
 }

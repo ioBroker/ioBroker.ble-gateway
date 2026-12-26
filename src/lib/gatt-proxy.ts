@@ -117,6 +117,57 @@ function requestedMtu(value: unknown): number | undefined {
     return Math.min(Math.max(n, ATT_DEFAULT_MTU), ATT_MAX_MTU);
 }
 
+const UUID_RE = /^(?:[0-9a-f]{1,4}|[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+interface TargetedGattDiscovery {
+    serviceUuid: string;
+    characteristicUuids: string[];
+}
+
+function checkedUuid(value: unknown): string | undefined {
+    return typeof value === 'string' && UUID_RE.test(value) ? normalizeUuid(value) : undefined;
+}
+
+/**
+ * HCI noble compares native (unpadded) 16-bit UUID strings in its discovery filter.
+ * Also allow the 128-bit representation of the same Bluetooth base UUID.
+ */
+function discoveryAliases(uuid: string, hci: boolean): string[] {
+    if (uuid.length !== 4) {
+        return [uuid];
+    }
+    return [
+        ...new Set([uuid, ...(hci ? [parseInt(uuid, 16).toString(16)] : []), `0000${uuid}00001000800000805f9b34fb`]),
+    ];
+}
+
+/** Validate optional discovery arguments before opening a link or choosing a radio. */
+export function targetedGattDiscovery(payload: GattConnectPayload): TargetedGattDiscovery | undefined {
+    if (payload?.serviceUuid === undefined && payload?.characteristicUuids === undefined) {
+        return undefined;
+    }
+    const serviceUuid = checkedUuid(payload.serviceUuid);
+    if (!serviceUuid) {
+        throw new Error('Invalid or missing serviceUuid for targeted GATT discovery');
+    }
+    if (payload.characteristicUuids === undefined) {
+        return { serviceUuid, characteristicUuids: [] };
+    }
+    const list = payload.characteristicUuids;
+    if (!Array.isArray(list) || !list.length || list.length > 32) {
+        throw new Error('characteristicUuids must contain between 1 and 32 UUIDs');
+    }
+    const characteristicUuids: string[] = [];
+    for (const value of list) {
+        const uuid = checkedUuid(value);
+        if (!uuid || characteristicUuids.includes(uuid)) {
+            throw new Error('characteristicUuids must contain valid, unique UUIDs');
+        }
+        characteristicUuids.push(uuid);
+    }
+    return { serviceUuid, characteristicUuids };
+}
+
 /** ATT MTU noble uses for the link of a connected peripheral. */
 function linkMtu(peripheral: any): number {
     const n = Number(getHciGatt(peripheral)?._mtu ?? peripheral?.mtu);
@@ -189,6 +240,7 @@ export class GattProxy {
         const discoverMs = clampMs(payload.discoverTimeoutMs, DEFAULT_DISCOVER_TIMEOUT_MS, 60000);
         const connectMs = clampMs(payload.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS, 60000);
         const mtu = requestedMtu(payload.mtu);
+        const target = targetedGattDiscovery(payload);
 
         if (this.connecting.has(address)) {
             throw new Error(`A connect to ${address} is already in progress`);
@@ -226,7 +278,7 @@ export class GattProxy {
             const run = async (): Promise<GattConnectResult> => {
                 await this.holdScan();
                 try {
-                    return await this.doConnect(owner, address, peripheral, connectMs, mtu);
+                    return await this.doConnect(owner, address, peripheral, connectMs, mtu, target);
                 } finally {
                     this.releaseScanSoon();
                 }
@@ -245,6 +297,7 @@ export class GattProxy {
         peripheral: any,
         connectMs: number,
         mtu: number | undefined,
+        target?: TargetedGattDiscovery,
     ): Promise<GattConnectResult> {
         if (peripheral.state === 'connected') {
             // No connection of ours uses this address (connect() checked that),
@@ -267,11 +320,13 @@ export class GattProxy {
 
         let discovered: { characteristics?: any[] };
         try {
-            discovered = await this.withTimeout(
-                Promise.resolve(peripheral.discoverAllServicesAndCharacteristicsAsync()),
-                SERVICES_TIMEOUT_MS,
-                `Service discovery timeout for ${address}`,
-            );
+            discovered = target
+                ? { characteristics: await this.discoverTargeted(peripheral, target, address) }
+                : await this.withTimeout(
+                      Promise.resolve(peripheral.discoverAllServicesAndCharacteristicsAsync()),
+                      SERVICES_TIMEOUT_MS,
+                      `Service discovery timeout for ${address}`,
+                  );
         } catch (e) {
             await this.withTimeout(
                 Promise.resolve(peripheral.disconnectAsync()),
@@ -323,6 +378,91 @@ export class GattProxy {
             `gatt: ${owner} connected ${address} as ${id} (${characteristics.length} characteristics, MTU ${linkMtuValue})`,
         );
         return { connectionId: id, address, characteristics, mtu: linkMtuValue };
+    }
+
+    /**
+     * Discover only the requested service and then its characteristics, instead of
+     * everything the device has, and check that the result is complete and unambiguous.
+     */
+    private async discoverTargeted(peripheral: any, target: TargetedGattDiscovery, address: string): Promise<any[]> {
+        const deadline = performance.now() + SERVICES_TIMEOUT_MS;
+        const hci = !!getHciGatt(peripheral);
+        const servicesFilter = discoveryAliases(target.serviceUuid, hci);
+        const characteristicsFilter = target.characteristicUuids.flatMap(uuid => discoveryAliases(uuid, hci));
+        const step = async (operation: () => Promise<any[]>): Promise<any[]> => {
+            const remaining = deadline - performance.now();
+            if (remaining <= 0) {
+                throw new Error(`Targeted GATT discovery timeout for ${address}`);
+            }
+            return this.withTimeout(
+                Promise.resolve(operation()),
+                Math.ceil(remaining),
+                `Targeted GATT discovery timeout for ${address}`,
+            );
+        };
+
+        // Retry only after a completed but incomplete discovery. A hanging or invalid
+        // response must never start another operation on the same connection.
+        for (let attempt = 0; attempt < 2; attempt++) {
+            if (attempt) {
+                // Let the completed ATT discovery settle, within the original time budget.
+                if (deadline - performance.now() <= 250) {
+                    throw new Error(`Targeted GATT discovery timeout for ${address}`);
+                }
+                await this.host.timers.delay(250);
+            }
+            // HCI noble's supplementary servicesDiscovered event carries the raw service
+            // list before the public UUID-based result deduplicates entries. Reject a
+            // duplicate when observed; do not rely on private handle maps.
+            let rawMatches = 0;
+            const onServices = (_peripheral: unknown, raw: unknown): void => {
+                if (Array.isArray(raw)) {
+                    rawMatches = raw.filter(service => checkedUuid(service?.uuid) === target.serviceUuid).length;
+                }
+            };
+            let services: any[];
+            peripheral.on('servicesDiscovered', onServices);
+            try {
+                services = await step(() => peripheral.discoverServicesAsync(servicesFilter));
+            } finally {
+                peripheral.removeListener('servicesDiscovered', onServices);
+            }
+            if (
+                rawMatches > 1 ||
+                !Array.isArray(services) ||
+                services.length > 1 ||
+                services.some(service => checkedUuid(service?.uuid) !== target.serviceUuid)
+            ) {
+                throw new Error(`Ambiguous or incorrectly associated GATT service ${target.serviceUuid}`);
+            }
+            if (!services.length) {
+                continue;
+            }
+            const characteristics = await step(() => services[0].discoverCharacteristicsAsync(characteristicsFilter));
+            if (!Array.isArray(characteristics)) {
+                throw new Error('Invalid targeted GATT characteristic discovery response');
+            }
+            const seen = new Set<string>();
+            for (const characteristic of characteristics) {
+                const uuid = checkedUuid(characteristic?.uuid);
+                const serviceUuid = checkedUuid(characteristic?._serviceUuid);
+                if (!uuid || serviceUuid !== target.serviceUuid) {
+                    throw new Error(`Incorrectly associated GATT characteristic in service ${target.serviceUuid}`);
+                }
+                if (seen.has(uuid)) {
+                    throw new Error(`Duplicate GATT characteristic ${uuid} in service ${target.serviceUuid}`);
+                }
+                if (target.characteristicUuids.length && !target.characteristicUuids.includes(uuid)) {
+                    throw new Error(`Unexpected GATT characteristic ${uuid} in service ${target.serviceUuid}`);
+                }
+                seen.add(uuid);
+            }
+            if (seen.size && target.characteristicUuids.every(uuid => seen.has(uuid))) {
+                this.host.log.debug(`gatt: targeted discovery returned ${seen.size} characteristics`);
+                return characteristics;
+            }
+        }
+        throw new Error(`Incomplete targeted GATT discovery for service ${target.serviceUuid}`);
     }
 
     public subscribe(owner: string, p: GattSubscribePayload): Promise<void> {

@@ -264,7 +264,7 @@ UUIDs may be short (`fff1`) or long. Every command answers `{ ok: true, … }` o
 
 | Command               | Payload                                                              | Answer                                                   |
 |-----------------------|----------------------------------------------------------------------|----------------------------------------------------------|
-| `gattConnect`         | `{ address, discoverTimeoutMs?, connectTimeoutMs?, mtu?, radio?, writeAndSubscribe? }` | `{ ok, connectionId, address, characteristics[], mtu, radio }` |
+| `gattConnect`         | `{ address, discoverTimeoutMs?, connectTimeoutMs?, mtu?, radio?, writeAndSubscribe?, serviceUuid?, characteristicUuids? }` | `{ ok, connectionId, address, characteristics[], mtu, radio }` |
 | `gattSubscribe`       | `{ connectionId, characteristic, service?, passive? }`               | `{ ok }`                                                 |
 | `gattUnsubscribe`     | `{ connectionId, characteristic, service? }`                         | `{ ok }`                                                 |
 | `gattWrite`           | `{ connectionId, characteristic, service?, data, withoutResponse? }` | `{ ok }`                                                 |
@@ -279,6 +279,18 @@ UUIDs may be short (`fff1`) or long. Every command answers `{ ok: true, … }` o
   15 s), then connects (`connectTimeoutMs`, default 15 s) and discovers all
   services. `characteristics` lists `{ serviceUuid, uuid, properties }`.
   Allow about 45 s for the answer.
+- **Targeted discovery (local controller only):** `serviceUuid` limits discovery
+  to one actual service; optional `characteristicUuids` contains 1–32 unique
+  UUIDs required in that service. The gateway discovers that service and then
+  its characteristics sequentially. Incomplete results can be retried once
+  after a short settle delay within the existing 10 s service discovery budget.
+  Ambiguous, duplicate or incorrectly associated results reported by the
+  Bluetooth backend fail without returning a connection. UUIDs may be 16-bit
+  or full 128-bit UUIDs; the HCI backend also exposes raw duplicate services. With
+  these options the gateway uses its local controller; explicitly naming a
+  remote radio or having no local controller is an error. Without these
+  options, discovery and radio selection are unchanged. `getStatus.features`
+  reports `gattTargetedDiscovery` when this option is available.
 - **MTU**: `mtu` (23…517) is the ATT MTU to request, default 256. The link gets
   the smaller of it and the device's MTU; the answer's `mtu` reports the result.
   A `gattWrite` with `withoutResponse` carries at most `mtu - 3` bytes (longer
@@ -375,7 +387,7 @@ service UUID as plain string, like before.
 
 | State                | Type    | Description                              |
 |----------------------|---------|------------------------------------------|
-| `info.connection`    | boolean | Controller open and scanning             |
+| `info.connection`    | boolean | Bluetooth scanning, active GATT connection, or remote source with no local controller |
 | `info.subscribers`   | number  | Number of subscribed adapters            |
 | `info.subscriptions` | string  | JSON list of active subscriptions        |
 | `info.connections`   | number  | Open GATT connections                    |
@@ -396,6 +408,10 @@ service UUID as plain string, like before.
    ### **WORK IN PROGRESS**
 -->
 ### **WORK IN PROGRESS**
+* (@Voodoo2man) Added optional, verified service-specific GATT discovery on the local controller.
+* (@Voodoo2man) Kept the connection indicator active during established GATT connections even without scanning.
+* (@GermanBluefox) The connection indicator turns green again when a lost Bluetooth controller is back; before, it stayed red until the next subscription
+* (@GermanBluefox) GATT discovery on the own controller no longer lists characteristics under a wrong service if the device answers with more than was asked for
 * (@SimonFischer04) The own controller delivers an advertisement and its scan response separately; before, the manufacturer data of the scan response replaced the one of the advertisement (e.g. the measurement of a Govee H5075). Subscribers without `minIntervalMs` get two to three times as many packets; set it if you do not need every one
 
 ### 0.5.0 (2026-12-26)

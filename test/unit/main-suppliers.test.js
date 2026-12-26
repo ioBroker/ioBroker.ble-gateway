@@ -192,6 +192,136 @@ describe('suppliers in the adapter', () => {
         ]);
     });
 
+    describe('connection indicator with local GATT', () => {
+        let scanning;
+        let wanted;
+        let powered;
+        let suspended;
+        let peripheral;
+        const connection = () => adapter.states.get(`${NS}.info.connection`);
+        const count = () => adapter.states.get(`${NS}.info.connections`);
+
+        beforeEach(() => {
+            adapter.config.hciDevice = 'auto';
+            adapter.resolveController = async () => 0;
+            adapter.ensureNoble = async () => {};
+            adapter.delay = async () => {};
+            scanning = false;
+            wanted = false;
+            powered = true;
+            suspended = false;
+            adapter.scanner = {
+                isPoweredOn: () => powered,
+                getPowerState: () => powered ? 'poweredOn' : 'poweredOff',
+                isScanning: () => scanning,
+                start: async () => { wanted = true; scanning = !suspended; },
+                stop: async () => { wanted = scanning = false; },
+                suspend: async () => { suspended = true; scanning = false; },
+                resume: async () => { suspended = false; scanning = wanted && powered; },
+            };
+            peripheral = new EventEmitter();
+            peripheral.state = 'disconnected';
+            peripheral.connectAsync = async () => { peripheral.state = 'connected'; };
+            peripheral.disconnectAsync = async () => { peripheral.state = 'disconnected'; };
+            peripheral.discoverAllServicesAndCharacteristicsAsync = async () => ({
+                characteristics: [{ uuid: 'fff1', _serviceUuid: 'fff0', properties: ['read'] }],
+            });
+            adapter.peripherals.set(ADDRESS, { peripheral, lastSeen: Date.now() });
+        });
+        afterEach(async () => {
+            await adapter.gatt.disconnectAll();
+            if (adapter.powerLossTimer) {
+                adapter.clearTimeout(adapter.powerLossTimer);
+            }
+        });
+
+        async function connect() {
+            const result = await message('easee.0', 'gattConnect', { address: ADDRESS, radio: 'local' });
+            expect(result.ok, result.error).to.equal(true);
+            return result.connectionId;
+        }
+
+        it('turns green for a GATT connection after the last scan subscription is removed', async () => {
+            await subscribe('easee.0', { macs: [ADDRESS] });
+            expect(connection()).to.equal(true);
+            await message('easee.0', 'unsubscribe', { subscriptionId: 's' });
+            expect(connection()).to.equal(false);
+            expect(scanning).to.equal(false);
+            const connectionId = await connect();
+            expect(count()).to.equal(1);
+            expect(connection()).to.equal(true);
+            expect(scanning).to.equal(false);
+            // A new scan subscription can disappear again without hiding the established link.
+            await subscribe('easee.0', { macs: [ADDRESS] });
+            await message('easee.0', 'unsubscribe', { subscriptionId: 's' });
+            expect(connection()).to.equal(true);
+            await message('easee.0', 'gattDisconnect', { connectionId });
+            expect(count()).to.equal(0);
+            expect(connection()).to.equal(false);
+        });
+
+        it('keeps scan-only status and reports controller power loss even with a tracked GATT link', async () => {
+            await subscribe('easee.0', { macs: [ADDRESS] });
+            const connectionId = await connect();
+            expect(connection()).to.equal(true);
+            adapter.handlePowerState('poweredOn');
+            powered = false;
+            adapter.handlePowerState('poweredOff');
+            expect(count()).to.equal(1);
+            expect(connection()).to.equal(false);
+            powered = true;
+            adapter.handlePowerState('poweredOn');
+            expect(connection()).to.equal(true);
+            await message('easee.0', 'gattDisconnect', { connectionId });
+            expect(count()).to.equal(0);
+            expect(connection()).to.equal(true);
+            await message('easee.0', 'unsubscribe', { subscriptionId: 's' });
+            expect(connection()).to.equal(false);
+        });
+    });
+
+    // With the real scanner: it restarts the scan only after the adapter has handled the power state.
+    it('turns the connection indicator green again when a lost controller is back', async () => {
+        const noble = new EventEmitter();
+        noble._state = 'poweredOff';
+        noble.startScanningAsync = async () => {};
+        noble.stopScanningAsync = async () => {};
+        noble.withBindings = () => noble;
+        const setPower = async state => {
+            noble._state = state;
+            noble.emit('stateChange', state);
+            await new Promise(resolve => setTimeout(resolve, 10));
+        };
+        const noblePath = require.resolve('@stoprocent/noble');
+        const realNoble = require.cache[noblePath];
+        require.cache[noblePath] = { id: noblePath, loaded: true, exports: noble };
+        const connection = () => adapter.states.get(`${NS}.info.connection`);
+        try {
+            adapter.config.hciDevice = 'auto';
+            adapter.resolveController = async () => 0;
+            adapter.patchNoble = () => {};
+            const subscribed = subscribe('ble.0', { macs: [ADDRESS] });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            await setPower('poweredOn');
+            await subscribed;
+            expect(connection()).to.equal(true);
+            await setPower('poweredOff');
+            expect(connection()).to.equal(false);
+            await setPower('poweredOn');
+            expect(adapter.scanner.isScanning()).to.equal(true);
+            expect(connection()).to.equal(true);
+        } finally {
+            if (adapter.powerLossTimer) {
+                adapter.clearTimeout(adapter.powerLossTimer);
+            }
+            if (realNoble) {
+                require.cache[noblePath] = realNoble;
+            } else {
+                delete require.cache[noblePath];
+            }
+        }
+    });
+
     it('writes gateways.<id>.connected without "." and ":" in the id, and info.connection', async () => {
         await deliver('esphome.0', 'proxy-og', []);
         expect([...adapter.objects.keys()]).to.deep.equal([
@@ -326,6 +456,25 @@ describe('suppliers in the adapter', () => {
             await deliver('esphome.0', 'a', [h5075(-80)]);
             await tablet([h5075(-60)]);
             expect(packets('ble.0').map(p => p.radio)).to.deep.equal(['esphome.0:a', 'esphome.0:a']);
+        });
+
+        it('uses the local controller for targeted GATT discovery and rejects unsupported remote routing', async () => {
+            const target = { address: ADDRESS, serviceUuid: 'fff0', characteristicUuids: ['fff1'] };
+            expect((await message('ble.0', 'getStatus', {})).features).to.include('gattTargetedDiscovery');
+            expect((await message('ble.0', 'gattConnect', target)).error).to.match(/No Bluetooth controller/);
+            expect((await message('ble.0', 'gattConnect', { ...target, radio: 'tablet' })).error).to.match(/only on the local controller/);
+            adapter.config.hciDevice = 'auto';
+            let opened = 0;
+            adapter.openController = async () => { opened++; };
+            const calls = [];
+            adapter.gatt.connect = async (owner, payload) => {
+                calls.push({ owner, payload });
+                return { connectionId: 'targeted' };
+            };
+            const answer = await message('ble.0', 'gattConnect', target);
+            expect(opened).to.equal(1);
+            expect(calls).to.deep.equal([{ owner: 'ble.0', payload: target }]);
+            expect(answer).to.include({ ok: true, connectionId: 'targeted', radio: 'local' });
         });
 
         it('are still awaited for a gattConnect when only a supplier hears the device', async () => {

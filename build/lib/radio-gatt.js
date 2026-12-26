@@ -150,6 +150,9 @@ class RadioGatt {
         }));
     }
     async connect(owner, radio, payload) {
+        if (payload?.serviceUuid !== undefined || payload?.characteristicUuids !== undefined) {
+            throw new Error('Targeted GATT discovery is supported only on the local controller');
+        }
         const address = String(payload?.address || '')
             .trim()
             .toLowerCase();

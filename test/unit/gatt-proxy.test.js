@@ -96,6 +96,181 @@ describe('GATT proxy', () => {
         await proxy.disconnectAll();
     });
 
+    describe('targeted GATT discovery', () => {
+        const SERVICE = 'be31230697972ebcc94708eff95544bc';
+        const C1 = '0000fff1-0000-1000-8000-00805f9b34fb';
+        const C2 = 'fff2';
+        const payload = { address: ADDRESS, serviceUuid: SERVICE, characteristicUuids: [C1, C2] };
+        let calls;
+        let service;
+        let c1;
+        let c2;
+        const rejected = async (promise, pattern) => {
+            let error;
+            try {
+                await promise;
+            } catch (e) {
+                error = e;
+            }
+            expect(error?.message).to.match(pattern);
+        };
+
+        beforeEach(() => {
+            calls = [];
+            c1 = makeCharacteristic();
+            c1._serviceUuid = SERVICE;
+            c2 = makeCharacteristic();
+            c2.uuid = C2;
+            c2._serviceUuid = SERVICE;
+            service = {
+                uuid: SERVICE,
+                discoverCharacteristicsAsync: async uuids => {
+                    calls.push(['characteristics', uuids]);
+                    return [c1, c2];
+                },
+            };
+            peripheral.discoverServicesAsync = async uuids => {
+                calls.push(['services', uuids]);
+                return [service];
+            };
+            peripheral.discoverAllServicesAndCharacteristicsAsync = async () => {
+                calls.push(['legacy']);
+                return { characteristics: [peripheral.ch] };
+            };
+        });
+
+        it('discovers the exact service then its requested characteristics, without broad discovery', async () => {
+            const answer = await proxy.connect(OWNER, payload);
+            expect(calls).to.deep.equal([
+                ['services', [SERVICE]],
+                ['characteristics', ['fff1', '0000fff100001000800000805f9b34fb', C2, '0000fff200001000800000805f9b34fb']],
+            ]);
+            expect(answer.characteristics.map(c => [c.serviceUuid, c.uuid])).to.deep.equal([
+                [SERVICE, 'fff1'], [SERVICE, C2],
+            ]);
+            await proxy.write(OWNER, { connectionId: answer.connectionId, characteristic: C2, service: SERVICE, data: '01' });
+            expect(c1.calls).to.deep.equal([]);
+            expect(c2.calls).to.deep.equal([['write', '01', false]]);
+        });
+
+        it('supports zero-padded, unpadded and base-UUID forms with the HCI filter', async () => {
+            service.uuid = 'ff';
+            c1.uuid = 'ab';
+            c1._serviceUuid = 'ff';
+            service.discoverCharacteristicsAsync = async uuids => {
+                calls.push(['characteristics', uuids]);
+                // Installed noble HCI uses exact string comparison; it emits unpadded UUIDs.
+                return uuids.includes('ab') ? [c1] : [];
+            };
+            peripheral.discoverServicesAsync = async uuids => {
+                calls.push(['services', uuids]);
+                return uuids.includes('ff') ? [service] : [];
+            };
+            const result = await proxy.connect(OWNER, {
+                address: ADDRESS,
+                serviceUuid: '00ff',
+                characteristicUuids: ['000000ab-0000-1000-8000-00805f9b34fb'],
+            });
+            expect(result.characteristics.map(c => [c.serviceUuid, c.uuid])).to.deep.equal([['00ff', '00ab']]);
+            expect(calls[0][1]).to.include.members(['00ff', 'ff', '000000ff00001000800000805f9b34fb']);
+            expect(calls[1][1]).to.include.members(['00ab', 'ab', '000000ab00001000800000805f9b34fb']);
+        });
+
+        it('rejects duplicate physical services exposed by the raw HCI discovery event', async () => {
+            peripheral.discoverServicesAsync = async () => {
+                peripheral.emit('servicesDiscovered', peripheral, [
+                    { uuid: SERVICE, startHandle: 1, endHandle: 20 },
+                    { uuid: SERVICE, startHandle: 21, endHandle: 40 },
+                ]);
+                return [service]; // Noble's public result deduplicates the UUIDs.
+            };
+            await rejected(proxy.connect(OWNER, payload), /Ambiguous/);
+            expect(peripheral.listenerCount('servicesDiscovered')).to.equal(0);
+            expect(proxy.size).to.equal(0);
+            expect(peripheral.state).to.equal('disconnected');
+        });
+
+        it('can discover all characteristics of a single service when no UUID list is supplied', async () => {
+            const result = await proxy.connect(OWNER, { address: ADDRESS, serviceUuid: SERVICE });
+            expect(result.characteristics).to.have.length(2);
+            expect(calls).to.deep.equal([['services', [SERVICE]], ['characteristics', []]]);
+        });
+
+        it('leaves legacy discovery unchanged when no selectors are supplied', async () => {
+            const result = await proxy.connect(OWNER, { address: ADDRESS });
+            expect(calls).to.deep.equal([['legacy']]);
+            expect(result.characteristics.map(c => [c.serviceUuid, c.uuid])).to.deep.equal([['fff0', 'fff1']]);
+        });
+
+        it('rejects duplicate or incorrectly associated service and characteristic responses', async () => {
+            peripheral.discoverServicesAsync = async () => [service, service];
+            await rejected(proxy.connect(OWNER, payload), /Ambiguous/);
+            expect(proxy.size).to.equal(0);
+            expect(peripheral.state).to.equal('disconnected');
+            peripheral.discoverServicesAsync = async () => [{ ...service, uuid: '1800' }];
+            await rejected(proxy.connect(OWNER, payload), /incorrectly associated GATT service/);
+            peripheral.discoverServicesAsync = async () => [service];
+            service.discoverCharacteristicsAsync = async () => [c1, c1, c2];
+            await rejected(proxy.connect(OWNER, payload), /Duplicate GATT characteristic/);
+            service.discoverCharacteristicsAsync = async () => [c1, { ...c2, _serviceUuid: '1800' }];
+            await rejected(proxy.connect(OWNER, payload), /Incorrectly associated GATT characteristic/);
+            service.discoverCharacteristicsAsync = async () => [c1, c2, { uuid: '2a00', _serviceUuid: SERVICE }];
+            await rejected(proxy.connect(OWNER, payload), /Unexpected GATT characteristic/);
+            expect(proxy.size).to.equal(0);
+            expect(peripheral.state).to.equal('disconnected');
+        });
+
+        it('retries one completed but incomplete response and uses only the final complete result', async () => {
+            let attempts = 0;
+            service.discoverCharacteristicsAsync = async () => ++attempts === 1 ? [c1] : [c1, c2];
+            const result = await proxy.connect(OWNER, payload);
+            expect(attempts).to.equal(2);
+            expect(result.characteristics.map(c => c.uuid)).to.deep.equal(['fff1', C2]);
+        });
+
+        it('fails and disconnects if a required characteristic remains missing after one retry', async () => {
+            let attempts = 0;
+            service.discoverCharacteristicsAsync = async () => { attempts++; return [c1]; };
+            await rejected(proxy.connect(OWNER, payload), /Incomplete targeted GATT discovery/);
+            expect(attempts).to.equal(2);
+            expect(peripheral.state).to.equal('disconnected');
+            expect(proxy.size).to.equal(0);
+        });
+
+        it('does not retry outside the original discovery time budget', async () => {
+            const now = performance.now;
+            let time = 0;
+            performance.now = () => time;
+            service.discoverCharacteristicsAsync = async () => {
+                time += 10_001;
+                return [c1];
+            };
+            try {
+                await rejected(proxy.connect(OWNER, payload), /Targeted GATT discovery timeout/);
+                expect(calls).to.deep.equal([['services', [SERVICE]]]);
+                expect(proxy.size).to.equal(0);
+                expect(peripheral.state).to.equal('disconnected');
+            } finally {
+                performance.now = now;
+            }
+        });
+
+        it('validates selector types, format, uniqueness and list bounds before connecting', async () => {
+            for (const selectors of [
+                { characteristicUuids: [C1] }, { serviceUuid: '' }, { serviceUuid: 'f-ff0' },
+                { serviceUuid: SERVICE, characteristicUuids: [] },
+                { serviceUuid: SERVICE, characteristicUuids: 'fff1' },
+                { serviceUuid: SERVICE, characteristicUuids: [C1, 'fff1'] },
+                { serviceUuid: SERVICE, characteristicUuids: [null] },
+                { serviceUuid: SERVICE, characteristicUuids: Array.from({ length: 33 }, (_, i) => (0x2200 + i).toString(16)) },
+            ]) {
+                await rejected(proxy.connect(OWNER, { address: ADDRESS, ...selectors }), /Uuid/);
+            }
+            expect(peripheral.connectOptions).to.deep.equal([]);
+            expect(calls).to.deep.equal([]);
+        });
+    });
+
     describe('MTU', () => {
         it('reports the MTU of the link and requests noble’s default without `mtu`', async () => {
             const r = await proxy.connect(OWNER, { address: ADDRESS });

@@ -181,6 +181,10 @@ export interface BleGattConnectOptions {
     radio?: string;
     /** The connection needs `writeAndSubscribe()`: radios whose app does not offer it are passed over (gateway 0.4.0). */
     writeAndSubscribe?: boolean;
+    /** Discover only this service on the local controller, not all services. */
+    serviceUuid?: string;
+    /** Required unique characteristics in that service, up to 32. */
+    characteristicUuids?: string[];
 }
 
 export interface BleGattSubscribeOptions {
@@ -563,6 +567,8 @@ export class BleGatewayClient {
                 ...(opts.mtu ? { mtu: opts.mtu } : {}),
                 ...(opts.radio ? { radio: opts.radio } : {}),
                 ...(opts.writeAndSubscribe ? { writeAndSubscribe: true } : {}),
+                ...(opts.serviceUuid !== undefined ? { serviceUuid: opts.serviceUuid } : {}),
+                ...(opts.characteristicUuids !== undefined ? { characteristicUuids: opts.characteristicUuids } : {}),
             },
             // discovery + link + service discovery (10 s on the gateway) + margin
             discoverTimeoutMs + connectTimeoutMs + 15000,

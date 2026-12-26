@@ -145,6 +145,10 @@ export interface GattConnectPayload {
      * does not offer it are passed over (refused if named in `radio`).
      */
     writeAndSubscribe?: boolean;
+    /** Discover exactly this service on the local controller (optional). */
+    serviceUuid?: string;
+    /** Unique characteristic UUIDs required in that service, up to 32. Requires serviceUuid. */
+    characteristicUuids?: string[];
 }
 
 export interface GattCharacteristicInfo {

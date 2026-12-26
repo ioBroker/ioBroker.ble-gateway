@@ -60,6 +60,10 @@ export interface BleGattConnectOptions {
     radio?: string;
     /** The connection needs `writeAndSubscribe()`: radios whose app does not offer it are passed over (gateway 0.4.0). */
     writeAndSubscribe?: boolean;
+    /** Discover only this service on the local controller, not all services. */
+    serviceUuid?: string;
+    /** Required unique characteristics in that service, up to 32. */
+    characteristicUuids?: string[];
 }
 export interface BleGattSubscribeOptions {
     /** Service UUID — only needed when the characteristic UUID exists in several services. */

@@ -189,7 +189,7 @@
       "type": "state",
       "common": {
         "role": "indicator.connected",
-        "name": "Controller open and scanning",
+        "name": "Bluetooth scanning or active connection",
         "type": "boolean",
         "read": true,
         "write": false,

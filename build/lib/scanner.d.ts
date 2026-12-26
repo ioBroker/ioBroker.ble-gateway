@@ -28,7 +28,9 @@ export declare class BleScanner {
     private readonly noble;
     private readonly log;
     private readonly timers;
+    private readonly onScanningChange?;
     private scanning;
+    private reportedScanning;
     private wanted;
     private suspendCount;
     private pausedLogged;
@@ -37,7 +39,14 @@ export declare class BleScanner {
     private onDiscover;
     private scanStartedAt;
     private lastAdvAt;
-    constructor(noble: any, log: MinimalLogger, timers: AdapterTimers);
+    /**
+     * @param noble noble instance
+     * @param log logger
+     * @param timers timers of the adapter
+     * @param onScanningChange called after the scan started or stopped for whatever reason, e.g. when it
+     * runs again after a power loss. Not called for a stop that the same step undoes (restart).
+     */
+    constructor(noble: any, log: MinimalLogger, timers: AdapterTimers, onScanningChange?: () => void);
     getPowerState(): string;
     isPoweredOn(): boolean;
     isScanning(): boolean;
@@ -64,6 +73,8 @@ export declare class BleScanner {
     /** Undo one suspend(). Scanning resumes when the last suspend is undone and it is still wanted. */
     resume(): Promise<void>;
     private reconcile;
+    private enqueue;
+    private reportScanning;
     private sync;
     private handleExternalScanStop;
     private doStart;

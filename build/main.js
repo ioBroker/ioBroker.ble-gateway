@@ -265,7 +265,10 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             timers: this,
             findPeripheral: (address, timeoutMs) => this.findPeripheral(address, timeoutMs),
             suspendScan: () => this.scanner?.suspend() ?? Promise.resolve(),
-            resumeScan: () => this.scanner?.resume() ?? Promise.resolve(),
+            resumeScan: async () => {
+                await this.scanner?.resume();
+                await this.updateConnectionStatus().catch(() => undefined);
+            },
             send: (instance, command, message) => this.sendTo(instance, command, message),
             onChange: () => this.connectionsChanged(),
         });
@@ -286,7 +289,19 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     connectionsChanged() {
         if (!this.stopping) {
             void this.setStateAsync('info.connections', this.gatt.size + this.radioGatt.size, true).catch(() => undefined);
+            void this.updateConnectionStatus().catch(() => undefined);
         }
+    }
+    // Scanning and GATT are independent uses of the same controller. A GATT
+    // client may unsubscribe from advertisements while its connection stays open.
+    async updateConnectionStatus() {
+        if (this.stopping) {
+            return;
+        }
+        const localActive = Boolean(this.scanner?.isPoweredOn() &&
+            (this.scanner.isScanning() || this.gatt.size > 0 || (this.needsScan() && this.gatt.isHoldingScan())));
+        const connected = this.noController() ? this.hasRemoteSource() : localActive || this.radioGatt.size > 0;
+        await this.setStateAsync('info.connection', connected, true);
     }
     async onReady() {
         await this.setStateAsync('info.connection', false, true);
@@ -490,6 +505,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
             throw new Error('BLE not initialised');
         }
         await this.scanner.start((adv, peripheral) => this.handleAdvertisement(adv, peripheral));
+        await this.updateConnectionStatus().catch(() => undefined);
     }
     // Anything that needs advertisements right now: subscribers, the
     // diagnostic scan, or a gattConnect waiting for its device to show up.
@@ -501,7 +517,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
     async maybeStopScanning() {
         if (!this.needsScan() && this.scanner) {
             await this.scanner.stop();
-            await this.setStateAsync('info.connection', false, true);
+            await this.updateConnectionStatus();
         }
     }
     // Resolve the configured (or given) controller to its current hciX id.
@@ -657,6 +673,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                 this.powerLossTimer = undefined;
                 this.log.info(`Bluetooth controller hci${this.currentHci} is back`);
             }
+            void this.updateConnectionStatus().catch(() => undefined);
             return;
         }
         if (!this.wasPoweredOn || this.powerLossTimer || this.stopping) {
@@ -664,7 +681,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         }
         this.log.warn(`Bluetooth controller hci${this.currentHci} is ${state} — restarting the adapter ` +
             `if it is not back within ${POWER_LOSS_RESTART_MS / 1000} s`);
-        void this.setStateAsync('info.connection', false, true).catch(() => undefined);
+        void this.updateConnectionStatus().catch(() => undefined);
         this.powerLossTimer = this.setTimeout(() => {
             this.powerLossTimer = undefined;
             void this.restartForController(`controller hci${this.currentHci} is ${state}`);
@@ -1086,7 +1103,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
                 }
                 await this.setStateAsync(`${objectId}.connected`, gateway.connected, true);
                 if (this.noController()) {
-                    await this.setStateAsync('info.connection', this.hasRemoteSource(), true);
+                    await this.updateConnectionStatus();
                 }
             }
             catch (e) {
@@ -1293,7 +1310,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         }
         await this.setStateAsync('info.radios', this.radios.size, true);
         if (this.noController()) {
-            await this.setStateAsync('info.connection', this.hasRemoteSource(), true);
+            await this.updateConnectionStatus();
         }
     }
     // A message to the app of a radio, through its web adapter's socket.
@@ -1471,7 +1488,7 @@ class BleGatewayAdapter extends adapter_core_1.Adapter {
         }
         setup.complete();
         await this.watchAlive(subscriberId);
-        await this.setStateAsync('info.connection', this.noController() ? this.hasRemoteSource() : true, true);
+        await this.updateConnectionStatus();
         await this.updateInfoStates();
         this.log.info(`Subscribed ${key} (filter: ${JSON.stringify(filter)})`);
         reply({ ok: true, controller: this.noController() ? null : this.controllerInfo() });

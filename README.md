@@ -386,7 +386,7 @@ service UUID as plain string, like before.
 
 | State                | Type    | Description                              |
 |----------------------|---------|------------------------------------------|
-| `info.connection`    | boolean | Controller open and scanning             |
+| `info.connection`    | boolean | Bluetooth scanning, active GATT connection, or remote source with no local controller |
 | `info.subscribers`   | number  | Number of subscribed adapters            |
 | `info.subscriptions` | string  | JSON list of active subscriptions        |
 | `info.connections`   | number  | Open GATT connections                    |
@@ -408,6 +408,7 @@ service UUID as plain string, like before.
 -->
 ### **WORK IN PROGRESS**
 - (Voodoo2man) Added optional, verified service-specific GATT discovery on the local controller.
+- (Voodoo2man) Kept the connection indicator active during established GATT connections even without scanning.
 
 ### 0.5.0 (2026-12-26)
 * (GermanBluefox) `@stoprocent/bluetooth-hci-socket`, which is loaded directly to read the controller list, is declared as an optional dependency (#57)

@@ -192,6 +192,94 @@ describe('suppliers in the adapter', () => {
         ]);
     });
 
+    describe('connection indicator with local GATT', () => {
+        let scanning;
+        let wanted;
+        let powered;
+        let suspended;
+        let peripheral;
+        const connection = () => adapter.states.get(`${NS}.info.connection`);
+        const count = () => adapter.states.get(`${NS}.info.connections`);
+
+        beforeEach(() => {
+            adapter.config.hciDevice = 'auto';
+            adapter.resolveController = async () => 0;
+            adapter.ensureNoble = async () => {};
+            adapter.delay = async () => {};
+            scanning = false;
+            wanted = false;
+            powered = true;
+            suspended = false;
+            adapter.scanner = {
+                isPoweredOn: () => powered,
+                getPowerState: () => powered ? 'poweredOn' : 'poweredOff',
+                isScanning: () => scanning,
+                start: async () => { wanted = true; scanning = !suspended; },
+                stop: async () => { wanted = scanning = false; },
+                suspend: async () => { suspended = true; scanning = false; },
+                resume: async () => { suspended = false; scanning = wanted && powered; },
+            };
+            peripheral = new EventEmitter();
+            peripheral.state = 'disconnected';
+            peripheral.connectAsync = async () => { peripheral.state = 'connected'; };
+            peripheral.disconnectAsync = async () => { peripheral.state = 'disconnected'; };
+            peripheral.discoverAllServicesAndCharacteristicsAsync = async () => ({
+                characteristics: [{ uuid: 'fff1', _serviceUuid: 'fff0', properties: ['read'] }],
+            });
+            adapter.peripherals.set(ADDRESS, { peripheral, lastSeen: Date.now() });
+        });
+        afterEach(async () => {
+            await adapter.gatt.disconnectAll();
+            if (adapter.powerLossTimer) {
+                adapter.clearTimeout(adapter.powerLossTimer);
+            }
+        });
+
+        async function connect() {
+            const result = await message('easee.0', 'gattConnect', { address: ADDRESS, radio: 'local' });
+            expect(result.ok, result.error).to.equal(true);
+            return result.connectionId;
+        }
+
+        it('turns green for a GATT connection after the last scan subscription is removed', async () => {
+            await subscribe('easee.0', { macs: [ADDRESS] });
+            expect(connection()).to.equal(true);
+            await message('easee.0', 'unsubscribe', { subscriptionId: 's' });
+            expect(connection()).to.equal(false);
+            expect(scanning).to.equal(false);
+            const connectionId = await connect();
+            expect(count()).to.equal(1);
+            expect(connection()).to.equal(true);
+            expect(scanning).to.equal(false);
+            // A new scan subscription can disappear again without hiding the established link.
+            await subscribe('easee.0', { macs: [ADDRESS] });
+            await message('easee.0', 'unsubscribe', { subscriptionId: 's' });
+            expect(connection()).to.equal(true);
+            await message('easee.0', 'gattDisconnect', { connectionId });
+            expect(count()).to.equal(0);
+            expect(connection()).to.equal(false);
+        });
+
+        it('keeps scan-only status and reports controller power loss even with a tracked GATT link', async () => {
+            await subscribe('easee.0', { macs: [ADDRESS] });
+            const connectionId = await connect();
+            expect(connection()).to.equal(true);
+            adapter.handlePowerState('poweredOn');
+            powered = false;
+            adapter.handlePowerState('poweredOff');
+            expect(count()).to.equal(1);
+            expect(connection()).to.equal(false);
+            powered = true;
+            adapter.handlePowerState('poweredOn');
+            expect(connection()).to.equal(true);
+            await message('easee.0', 'gattDisconnect', { connectionId });
+            expect(count()).to.equal(0);
+            expect(connection()).to.equal(true);
+            await message('easee.0', 'unsubscribe', { subscriptionId: 's' });
+            expect(connection()).to.equal(false);
+        });
+    });
+
     it('writes gateways.<id>.connected without "." and ":" in the id, and info.connection', async () => {
         await deliver('esphome.0', 'proxy-og', []);
         expect([...adapter.objects.keys()]).to.deep.equal([

@@ -11,5 +11,7 @@
     "Show status": "显示状态",
     "Shows the current controller state and active subscriptions.": "显示控制器的当前状态和活动订阅。",
     "None - only remote radios (apps)": "无 - 仅远程无线电（应用）",
-    "Apps such as ioBroker.visu for Android can register as remote radios and deliver the advertisements they receive through the web adapter. Choose \"None\" to use only them, without a Bluetooth controller on this host.": "诸如 Android 版 ioBroker.visu 之类的应用可以注册为远程无线电，并通过 Web 适配器传送它们接收到的广播。选择“无”可仅使用它们，而无需此主机上的蓝牙控制器。"
+    "Apps such as ioBroker.visu for Android can register as remote radios and deliver the advertisements they receive through the web adapter. Choose \"None\" to use only them, without a Bluetooth controller on this host.": "诸如 Android 版 ioBroker.visu 之类的应用可以注册为远程无线电，并通过 Web 适配器传送它们接收到的广播。选择“无”可仅使用它们，而无需此主机上的蓝牙控制器。",
+    "Enable persistent BLE bonding": "启用持久 BLE 配对",
+    "Allows clients to request persistent pairing through BlueZ on Linux. Temporarily pauses local scanning and GATT use; remote radios are unaffected. Disabled by default.": "允许客户端在 Linux 上通过 BlueZ 请求持久配对。暂时暂停本地扫描和 GATT 使用；远程无线模块不受影响。默认禁用。"
 }

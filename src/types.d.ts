@@ -10,6 +10,8 @@ export interface BleGatewayAdapterConfig {
     hciDevice: number | string;
     /** Duration (ms) of the one-shot diagnostic scan triggered from the admin UI. */
     scanDurationMs: number | string;
+    /** Explicit Linux opt-in to persistent bonding with local worker handover. */
+    enableBonding?: boolean;
 }
 
 /**
@@ -139,6 +141,23 @@ export type GatewayAnnounceAnswer =
 
 // ---- GATT proxy -------------------------------------------------------------
 // Binary values travel as HEX strings, UUIDs in short/normalized form ("fff1").
+
+/** Read-only status of a device on the local BlueZ controller. */
+export interface GattBondingStatusPayload {
+    address: string;
+}
+export type GattBondingStatusAnswer = { ok: true; paired: boolean; bonded: boolean } | { error: string; code: string };
+
+/** Explicit targeted request for a persistent local BlueZ bond. */
+export interface GattBondPayload {
+    address: string;
+    confirm: true;
+    name?: string;
+    allowTemporaryPairable?: boolean;
+}
+export type GattBondAnswer =
+    | { ok: true; paired: true; bonded: true; newlyBonded: boolean }
+    | { error: string; code: string };
 
 /** Payload of `gattConnect`. The device must advertise within `discoverTimeoutMs`. */
 export interface GattConnectPayload {

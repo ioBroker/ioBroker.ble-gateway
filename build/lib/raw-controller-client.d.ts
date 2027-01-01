@@ -1,0 +1,78 @@
+import { type ChildProcess } from 'node:child_process';
+import type { Writable } from 'node:stream';
+import type { GattProxy } from './gatt-proxy';
+import type { GattMethod } from './raw-controller-worker';
+import type { AdvertisementHandler } from './scanner';
+import type { GattConnectionInfo } from '../types';
+export type LocalGatt = Pick<GattProxy, 'size' | 'list' | 'hasOwner' | 'isHoldingScan' | GattMethod>;
+export interface LocalScanner {
+    getPowerState(): string;
+    isPoweredOn(): boolean;
+    isScanning(): boolean;
+    silentMs(): number;
+    refusedStatus(): number | undefined;
+    waitPoweredOn(timeoutMs?: number): Promise<void>;
+    start(handler: AdvertisementHandler): Promise<void>;
+    stop(): Promise<void>;
+    restart(): Promise<void>;
+    suspend?(): Promise<void>;
+    resume?(): Promise<void>;
+}
+export interface RawControllerHost {
+    log: (level: 'info' | 'warn' | 'error' | 'debug', message: string) => void;
+    state: (powerChanged: boolean, connectionChanged: boolean) => void;
+    push: (owner: string, command: string, message: unknown) => void;
+    lost: (error: Error) => void;
+    advertisement: AdvertisementHandler;
+}
+export declare class RawControllerClient implements LocalGatt, LocalScanner {
+    private readonly host;
+    private readonly launch;
+    private readonly stderr;
+    private child?;
+    private expectedExit;
+    private reportingLoss;
+    private pending;
+    private counter;
+    private connectionIdOffset;
+    private powerState;
+    private scanning;
+    private scanRefused?;
+    private holding;
+    private connections;
+    private onAdvertisement?;
+    private lastAdvertisement;
+    constructor(host: RawControllerHost, launch?: (hci: number, connectionIdOffset: number) => ChildProcess, stderr?: Writable);
+    open(hci: number): Promise<void>;
+    get size(): number;
+    list(): GattConnectionInfo[];
+    hasOwner(owner: string): boolean;
+    isHoldingScan(): boolean;
+    getPowerState(): string;
+    isPoweredOn(): boolean;
+    isScanning(): boolean;
+    silentMs(): number;
+    refusedStatus(): number | undefined;
+    waitPoweredOn(): Promise<void>;
+    start(handler: AdvertisementHandler): Promise<void>;
+    stop(): Promise<void>;
+    restart(): Promise<void>;
+    prepareBonding(): Promise<void>;
+    shutdown(): Promise<void>;
+    connect: GattProxy['connect'];
+    subscribe: GattProxy['subscribe'];
+    unsubscribe: GattProxy['unsubscribe'];
+    write: GattProxy['write'];
+    writeAndSubscribe: GattProxy['writeAndSubscribe'];
+    read: GattProxy['read'];
+    descriptors: GattProxy['descriptors'];
+    readDescriptor: GattProxy['readDescriptor'];
+    writeDescriptor: GattProxy['writeDescriptor'];
+    disconnect: GattProxy['disconnect'];
+    dropOwner: GattProxy['dropOwner'];
+    disconnectAll: GattProxy['disconnectAll'];
+    private exitWorker;
+    private call;
+    private receive;
+    private fail;
+}

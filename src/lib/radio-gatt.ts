@@ -211,6 +211,12 @@ export class RadioGatt {
         return undefined;
     }
 
+    /** An established, connecting or queued remote link to this exact address. */
+    public hasWorkFor(address: string): boolean {
+        const key = address.toLowerCase();
+        return this.connecting.has(key) || this.ownerOf(key) !== undefined;
+    }
+
     public countOf(radio: string): number {
         let n = 0;
         for (const c of this.connections.values()) {

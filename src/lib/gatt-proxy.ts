@@ -38,6 +38,11 @@ interface MinimalLogger {
 
 /** What the proxy needs from the gateway. */
 export interface GattProxyHost {
+    /** Continue the opaque numeric ID sequence across a local worker restart. */
+    connectionIdOffset?: number;
+    /** Preserve explicit MTU across a late successful native connection, only in the isolated worker. */
+    rememberRequestedMtu?(address: string, mtu: number | undefined, connectMs: number): (succeeded: boolean) => void;
+    clearRequestedMtu?(address: string): void;
     log: MinimalLogger;
     /** Timers of the adapter (js-controller clears them when it stops). */
     timers: AdapterTimers;
@@ -117,6 +122,19 @@ function requestedMtu(value: unknown): number | undefined {
     return Math.min(Math.max(n, ATT_DEFAULT_MTU), ATT_MAX_MTU);
 }
 
+/**
+ * True if only a new link can get the requested MTU: the link has less, and
+ * not because of the device, which accepted all that noble asked for.
+ */
+function needsNewLink(peripheral: any, requested: number | undefined): boolean {
+    if (requested === undefined) {
+        return false;
+    }
+    const negotiated = linkMtu(peripheral);
+    const asked = Number(getHciGatt(peripheral)?._desired_mtu);
+    return negotiated < requested && !(negotiated < asked);
+}
+
 /** ATT MTU noble uses for the link of a connected peripheral. */
 function linkMtu(peripheral: any): number {
     const n = Number(getHciGatt(peripheral)?._mtu ?? peripheral?.mtu);
@@ -149,6 +167,7 @@ export class GattProxy {
 
     public constructor(host: GattProxyHost, timing: Partial<GattScanPauseTiming> = {}) {
         this.host = host;
+        this.counter = host.connectionIdOffset ?? 0;
         this.timing = { ...DEFAULT_SCAN_PAUSE, ...timing };
     }
 
@@ -194,6 +213,11 @@ export class GattProxy {
             throw new Error(`A connect to ${address} is already in progress`);
         }
         this.connecting.add(address);
+        // A later default request must never inherit an expired explicit intent,
+        // even while this new request is still waiting for discovery.
+        if (mtu === undefined) {
+            this.host.clearRequestedMtu?.(address);
+        }
         try {
             for (const c of [...this.connections.values()]) {
                 if (c.address !== address) {
@@ -239,23 +263,16 @@ export class GattProxy {
         }
     }
 
-    private async doConnect(
+    private async openLink(
         owner: string,
         address: string,
         peripheral: any,
         connectMs: number,
         mtu: number | undefined,
-    ): Promise<GattConnectResult> {
-        if (peripheral.state === 'connected') {
-            // No connection of ours uses this address (connect() checked that),
-            // yet noble holds a link: the controller reported an earlier
-            // connect as failed (e.g. HCI 0x02) and completed it a moment
-            // later, and noble adopted it. Use that link — connecting again
-            // would only fail with "Peripheral already connected". Its MTU
-            // was negotiated already and cannot change.
-            this.host.log.debug(`gatt: ${owner} takes over the open link to ${address}`);
-        } else {
-            this.host.log.debug(`gatt: ${owner} connecting ${address}${mtu ? ` (MTU ${mtu})` : ''}...`);
+    ): Promise<void> {
+        this.host.log.debug(`gatt: ${owner} connecting ${address}${mtu ? ` (MTU ${mtu})` : ''}...`);
+        const settleMtu = this.host.rememberRequestedMtu?.(address, mtu, connectMs);
+        try {
             await this.withTimeout(
                 // noble requests the MTU right after the link is up (default 256)
                 Promise.resolve(peripheral.connectAsync(mtu ? { mtu } : undefined)),
@@ -263,15 +280,24 @@ export class GattProxy {
                 `Connect timeout for ${address}`,
                 () => peripheral.cancelConnect?.(),
             );
+            settleMtu?.(true);
+        } catch (e) {
+            // A failed native connect can still yield a late successful
+            // completion. Keep its explicit intent briefly, scoped to this address.
+            settleMtu?.(false);
+            throw e;
         }
+    }
 
-        let discovered: { characteristics?: any[] };
+    /** Service discovery of an open link; closes the link if it fails. */
+    private async discover(address: string, peripheral: any): Promise<{ characteristics?: any[] }> {
         try {
-            discovered = await this.withTimeout(
+            const discovered = await this.withTimeout(
                 Promise.resolve(peripheral.discoverAllServicesAndCharacteristicsAsync()),
                 SERVICES_TIMEOUT_MS,
                 `Service discovery timeout for ${address}`,
             );
+            return discovered ?? {};
         } catch (e) {
             await this.withTimeout(
                 Promise.resolve(peripheral.disconnectAsync()),
@@ -280,11 +306,51 @@ export class GattProxy {
             ).catch(() => undefined);
             throw e;
         }
+    }
+
+    private async doConnect(
+        owner: string,
+        address: string,
+        peripheral: any,
+        connectMs: number,
+        mtu: number | undefined,
+    ): Promise<GattConnectResult> {
+        let discovered: { characteristics?: any[] } | undefined;
+        if (peripheral.state === 'connected') {
+            // No connection of ours uses this address (connect() checked that),
+            // yet noble holds a link: the controller reported an earlier
+            // connect as failed (e.g. HCI 0x02) and completed it a moment
+            // later, and noble adopted it. Use that link — connecting again
+            // would only fail with "Peripheral already connected".
+            this.host.clearRequestedMtu?.(address);
+            this.host.log.debug(`gatt: ${owner} takes over the open link to ${address}`);
+            // Its MTU is negotiated once and cannot change. If noble asked for
+            // less than the owner wants, replace the link, once. The exchange
+            // can still be running; it is done after the service discovery.
+            if (!needsNewLink(peripheral, mtu)) {
+                discovered = await this.discover(address, peripheral);
+            }
+            if (needsNewLink(peripheral, mtu)) {
+                discovered = undefined;
+                this.host.log.debug(
+                    `gatt: the open link to ${address} has MTU ${linkMtu(peripheral)} instead of ${mtu}, connecting again`,
+                );
+                await this.withTimeout(
+                    Promise.resolve(peripheral.disconnectAsync()),
+                    DISCONNECT_TIMEOUT_MS,
+                    `Disconnect timeout for ${address}`,
+                );
+            }
+        }
+        if (!discovered) {
+            await this.openLink(owner, address, peripheral, connectMs, mtu);
+            discovered = await this.discover(address, peripheral);
+        }
 
         const id = `gatt${++this.counter}`;
         const characteristics: GattCharacteristicInfo[] = [];
         const chars = new Map<string, any>();
-        for (const ch of discovered?.characteristics || []) {
+        for (const ch of discovered.characteristics || []) {
             const uuid = normalizeUuid(String(ch.uuid));
             const serviceUuid = normalizeUuid(String(ch._serviceUuid || ''));
             characteristics.push({
@@ -652,36 +718,68 @@ export class GattProxy {
         const range = handleRange(gatt, ch);
         return new Promise<T>((resolve, reject) => {
             let settled = false;
-            const onAttError = (_address: string, info: AttErrorInfo): void => {
-                const ours =
-                    !range ||
-                    (info.handle >= range.start && info.handle <= range.end) ||
-                    // an execute write may name no handle
-                    info.requestOpcode === ATT_OP_EXECUTE_WRITE_REQ;
-                if (!ours || settled) {
-                    return;
+            let pendingSecurity: AttErrorInfo | undefined;
+            const ours = (info: AttErrorInfo): boolean =>
+                !range ||
+                (info.handle >= range.start && info.handle <= range.end) ||
+                // an execute write may name no handle
+                info.requestOpcode === ATT_OP_EXECUTE_WRITE_REQ;
+            const cleanup = (
+                registered: Record<
+                    'attError' | 'attSecurityRequired' | 'attSecurityResolved',
+                    (address: string, info: AttErrorInfo) => void
+                >,
+            ): void => {
+                for (const [event, listener] of Object.entries(registered)) {
+                    gatt.removeListener(event as keyof typeof registered, listener);
                 }
-                settled = true;
-                gatt.removeListener('attError', onAttError);
-                reject(new Error(`${attErrorText(info.code)} on ${key}`));
             };
-            gatt.on('attError', onAttError);
-            fn().then(
-                value => {
+            const listeners = {
+                attError: (_address: string, info: AttErrorInfo): void => {
+                    if (!ours(info) || settled) {
+                        return;
+                    }
+                    settled = true;
+                    cleanup(listeners);
+                    reject(new Error(`${attErrorText(info.code)} on ${key}`));
+                },
+                attSecurityRequired: (_address: string, info: AttErrorInfo): void => {
+                    if (!settled && ours(info)) {
+                        pendingSecurity = info;
+                    }
+                },
+                attSecurityResolved: (_address: string, info: AttErrorInfo): void => {
+                    if (pendingSecurity === info) {
+                        pendingSecurity = undefined;
+                    }
+                },
+            };
+            for (const [event, listener] of Object.entries(listeners)) {
+                gatt.on(event as keyof typeof listeners, listener);
+            }
+            const onFailure = (e: unknown): void => {
+                if (!settled) {
+                    settled = true;
+                    cleanup(listeners);
+                    const cause = e instanceof Error ? e : new Error(String(e));
+                    reject(
+                        pendingSecurity
+                            ? new Error(`${attErrorText(pendingSecurity.code)} on ${key}`, { cause })
+                            : cause,
+                    );
+                }
+            };
+            try {
+                fn().then(value => {
                     if (!settled) {
                         settled = true;
-                        gatt.removeListener('attError', onAttError);
+                        cleanup(listeners);
                         resolve(value);
                     }
-                },
-                (e: unknown) => {
-                    if (!settled) {
-                        settled = true;
-                        gatt.removeListener('attError', onAttError);
-                        reject(e instanceof Error ? e : new Error(String(e)));
-                    }
-                },
-            );
+                }, onFailure);
+            } catch (e) {
+                onFailure(e);
+            }
         });
     }
 

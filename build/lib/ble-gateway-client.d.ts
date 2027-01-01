@@ -61,6 +61,27 @@ export interface BleGattConnectOptions {
     /** The connection needs `writeAndSubscribe()`: radios whose app does not offer it are passed over (gateway 0.4.0). */
     writeAndSubscribe?: boolean;
 }
+/** Read-only BlueZ status of the exact device on the gateway's local controller. */
+export interface BleGattBondingStatus {
+    ok: true;
+    paired: boolean;
+    bonded: boolean;
+}
+/** An explicitly confirmed, local-device pairing request. No automatic pairing or retry. */
+export interface BleGattBondOptions {
+    /** Must be explicitly provided by the caller for this exact device. */
+    confirm: true;
+    /** Optional exact local name from the recent matching advertisement. */
+    name?: string;
+    /** Permit a bounded temporary pairing window only when explicitly true. */
+    allowTemporaryPairable?: boolean;
+}
+/** A persistent bond was verified. Local access may remain busy until external BlueZ activity ends. */
+export interface BleGattBondResult extends BleGattBondingStatus {
+    paired: true;
+    bonded: true;
+    newlyBonded: boolean;
+}
 export interface BleGattSubscribeOptions {
     /** Service UUID — only needed when the characteristic UUID exists in several services. */
     service?: string;
@@ -87,6 +108,11 @@ interface AdapterLike {
 }
 /** Rejection of `request()` when the gateway did not answer in time. */
 export declare class BleGatewayTimeoutError extends Error {
+}
+/** A gateway error carrying its original machine-readable API code. */
+export declare class BleGatewayRequestError extends Error {
+    readonly code: string;
+    constructor(message: string, code: string);
 }
 /** An open GATT connection held by the gateway on behalf of this adapter. */
 export declare class BleGattConnection {
@@ -187,6 +213,21 @@ export declare class BleGatewayClient {
      * advertise within `discoverTimeoutMs`. Always call `disconnect()` when done.
      */
     gattConnect(address: string, opts?: BleGattConnectOptions): Promise<BleGattConnection>;
+    /** Query persistent bonding status without scanning or changing settings. Older gateways reject as unavailable. */
+    gattBondingStatus(address: string): Promise<BleGattBondingStatus>;
+    /**
+     * Request persistent bonding of an exact, recently advertised local device.
+     * Requires explicit confirmation by the caller. The gateway independently verifies authorization,
+     * recent local discovery evidence, controller availability and the persistent bond. A timeout does
+     * not establish success; this method never retries a state-changing request automatically.
+     *
+     * @param address The exact advertised Bluetooth address.
+     * @param options Explicit confirmation and optional scoped pairing permissions.
+     */
+    gattBond(address: string, options: BleGattBondOptions): Promise<BleGattBondResult>;
+    private assertBondingAvailable;
+    /** Check only the new bonding API capabilities, never the existing GATT methods. */
+    private requireBondingFeature;
     /**
      * Send a command to the gateway and wait for its answer. Rejects if the
      * gateway answers `{ error }` or does not answer within `timeoutMs`.

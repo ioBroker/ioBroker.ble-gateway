@@ -8,6 +8,11 @@ interface MinimalLogger {
 }
 /** What the proxy needs from the gateway. */
 export interface GattProxyHost {
+    /** Continue the opaque numeric ID sequence across a local worker restart. */
+    connectionIdOffset?: number;
+    /** Preserve explicit MTU across a late successful native connection, only in the isolated worker. */
+    rememberRequestedMtu?(address: string, mtu: number | undefined, connectMs: number): (succeeded: boolean) => void;
+    clearRequestedMtu?(address: string): void;
     log: MinimalLogger;
     /** Timers of the adapter (js-controller clears them when it stops). */
     timers: AdapterTimers;
@@ -47,6 +52,9 @@ export declare class GattProxy {
     hasOwner(owner: string): boolean;
     list(): GattConnectionInfo[];
     connect(owner: string, payload: GattConnectPayload): Promise<GattConnectResult>;
+    private openLink;
+    /** Service discovery of an open link; closes the link if it fails. */
+    private discover;
     private doConnect;
     subscribe(owner: string, p: GattSubscribePayload): Promise<void>;
     unsubscribe(owner: string, p: GattCharPayload): Promise<void>;

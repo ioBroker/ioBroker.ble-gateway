@@ -47,6 +47,8 @@ export declare class RadioGatt {
         owner: string;
         radio: string;
     } | undefined;
+    /** An established, connecting or queued remote link to this exact address. */
+    hasWorkFor(address: string): boolean;
     countOf(radio: string): number;
     list(): (GattConnectionInfo & {
         radio: string;

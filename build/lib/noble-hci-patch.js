@@ -15,12 +15,18 @@
 //    remaining parts and executed the write, which commits partial data. The
 //    rest of that long write is dropped now and the prepared writes are
 //    cancelled.
+// 4. Encryption: when the link becomes encrypted, noble sends the pending
+//    request again, which is right only if the device rejected it for missing
+//    encryption. If the encryption was started otherwise, the device answers
+//    both copies, and from then on every response completes the request after
+//    the one it belongs to: the service discovery listed characteristics under
+//    the wrong service. Only a rejected request is sent again now.
 //
 // The patch touches private prototypes of noble. It checks them first and
 // leaves noble alone if they changed; the proxy then works as before (errors
 // show up as timeouts).
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.ATT_MAX_MTU = exports.ATT_DEFAULT_MTU = void 0;
+exports.RecentMtuRequests = exports.ATT_MAX_MTU = exports.ATT_DEFAULT_MTU = void 0;
 exports.attErrorText = attErrorText;
 exports.applyNobleHciPatch = applyNobleHciPatch;
 exports.getHciGatt = getHciGatt;
@@ -34,6 +40,64 @@ const ATT_ECODE_INSUFF_ENC = 0x0f;
 exports.ATT_DEFAULT_MTU = 23;
 /** Largest ATT MTU (an attribute value has at most 512 bytes). */
 exports.ATT_MAX_MTU = 517;
+// Noble's Raw HCI Gatt constructor defaults to 256 when a late successful
+// HCI connection event no longer matches an in-flight connection request.
+const NOBLE_DEFAULT_DESIRED_MTU = 256;
+const LATE_MTU_WINDOW_MS = 5000;
+const MAX_MTU_INTENTS = 64;
+/** One isolated raw-controller worker's short-lived explicit MTU requests. */
+class RecentMtuRequests {
+    now;
+    intents = new Map();
+    constructor(now = Date.now) {
+        this.now = now;
+    }
+    /** Forget an old request immediately when a subsequent caller omits MTU. */
+    clear(address) {
+        this.intents.delete(address.toLowerCase());
+    }
+    /** Record immediately before connect; only the same attempt may settle it. */
+    begin(address, mtu, connectMs) {
+        const key = address.toLowerCase();
+        this.intents.delete(key);
+        if (mtu === undefined || !Number.isInteger(mtu) || mtu < exports.ATT_DEFAULT_MTU || mtu > exports.ATT_MAX_MTU) {
+            return () => undefined;
+        }
+        const now = this.now();
+        for (const [candidate, intent] of this.intents) {
+            if (intent.expires <= now) {
+                this.intents.delete(candidate);
+            }
+        }
+        if (this.intents.size >= MAX_MTU_INTENTS) {
+            this.intents.delete(this.intents.keys().next().value);
+        }
+        const intent = { mtu, expires: now + Math.max(0, Math.min(60000, connectMs)) + LATE_MTU_WINDOW_MS };
+        this.intents.set(key, intent);
+        return (succeeded) => {
+            if (this.intents.get(key) !== intent) {
+                return;
+            }
+            if (succeeded) {
+                this.intents.delete(key);
+            }
+            else {
+                intent.expires = Math.min(intent.expires, this.now() + LATE_MTU_WINDOW_MS);
+            }
+        };
+    }
+    /** A single initial MTU exchange may consume the exact device's request. */
+    take(address) {
+        if (typeof address !== 'string') {
+            return undefined;
+        }
+        const key = address.toLowerCase();
+        const intent = this.intents.get(key);
+        this.intents.delete(key);
+        return intent && intent.expires > this.now() ? intent.mtu : undefined;
+    }
+}
+exports.RecentMtuRequests = RecentMtuRequests;
 const PATCHED = Symbol.for('iobroker.ble-gateway.noble-hci-patch');
 const ATT_ERROR_NAMES = {
     0x01: 'invalid handle',
@@ -77,9 +141,11 @@ function startQueued(gatt) {
  * Patch the prototype of noble's HCI `Gatt` (see the header). Idempotent.
  *
  * @param gattPrototype `require('@stoprocent/noble/lib/hci-socket/gatt.js').prototype`
+ * @param recentMtu optional one-time lookup scoped to the isolated raw worker
+ * @param onRestoredMtu optional sanitized diagnostic for a changed late request
  * @returns false if noble's internals differ from what the patch expects (nothing was changed)
  */
-function applyNobleHciPatch(gattPrototype) {
+function applyNobleHciPatch(gattPrototype, recentMtu, onRestoredMtu) {
     if (!gattPrototype || (typeof gattPrototype !== 'object' && typeof gattPrototype !== 'function')) {
         return false;
     }
@@ -93,6 +159,7 @@ function applyNobleHciPatch(gattPrototype) {
         '_queueCommand',
         'longWrite',
         'onAclStreamData',
+        'onAclStreamEncrypt',
         'executeWriteRequest',
         'writeAtt',
         'emit',
@@ -104,9 +171,30 @@ function applyNobleHciPatch(gattPrototype) {
     const longWrites = new WeakMap();
     // Commands the patch queues itself: their errors are nobody's business.
     const internal = new WeakSet();
+    // Keep the original ATT error while noble attempts link encryption for this command.
+    const securityRequired = new WeakMap();
+    // Requests the device rejected until the link is encrypted.
+    const awaitingEncryption = new WeakSet();
     const originalLongWrite = proto.longWrite;
     const originalOnAclStreamData = proto.onAclStreamData;
     proto.exchangeMtu = function () {
+        // A late successful connection may be adopted after Noble lost its
+        // pending parameters. Restore the explicit request only when Noble
+        // substituted its default. Normal non-default requests are retained.
+        // Consume only an exchange that lost its native parameters. A
+        // normal 333-byte exchange may precede a later duplicate/default
+        // completion if Noble subsequently reports this attempt as failed.
+        const intended = this._desired_mtu === NOBLE_DEFAULT_DESIRED_MTU ? recentMtu?.(this._address) : undefined;
+        if (this._desired_mtu === NOBLE_DEFAULT_DESIRED_MTU &&
+            intended !== undefined &&
+            Number.isInteger(intended) &&
+            intended >= exports.ATT_DEFAULT_MTU &&
+            intended <= exports.ATT_MAX_MTU) {
+            this._desired_mtu = intended;
+            if (intended !== NOBLE_DEFAULT_DESIRED_MTU) {
+                onRestoredMtu?.(intended);
+            }
+        }
         this._queueCommand(this.mtuRequest(this._desired_mtu), (data) => {
             if (data[0] === ATT_OP_MTU_RESP && data.length >= 3) {
                 const peerMtu = data.readUInt16LE(1);
@@ -134,6 +222,14 @@ function applyNobleHciPatch(gattPrototype) {
     };
     proto.onAclStreamData = function (cid, data) {
         const cmd = this._currentCommand;
+        if (cid === ATT_CID && cmd?.callback && Buffer.isBuffer(data)) {
+            // A successful retry resolves this exact request, not the next operation.
+            const pending = securityRequired.get(cmd.buffer);
+            if (pending && data[0] === cmd.buffer[0] + 1) {
+                securityRequired.delete(cmd.buffer);
+                this.emit('attSecurityResolved', this._address, pending);
+            }
+        }
         if (cid !== ATT_CID ||
             !cmd ||
             !cmd.callback ||
@@ -147,7 +243,15 @@ function applyNobleHciPatch(gattPrototype) {
         const code = data[4];
         if ((code === ATT_ECODE_AUTHENTICATION || code === ATT_ECODE_AUTHORIZATION || code === ATT_ECODE_INSUFF_ENC) &&
             this._security !== 'medium') {
-            // noble encrypts the link and sends the request again
+            // noble encrypts the link, then the request is sent again (onAclStreamEncrypt)
+            awaitingEncryption.add(cmd.buffer);
+            // Report the reason but preserve noble's automatic link encryption and retry.
+            // Never reject a request merely because encryption was needed.
+            if (!internal.has(cmd.buffer)) {
+                const info = { requestOpcode: data[1], handle: data.readUInt16LE(2), code };
+                securityRequired.set(cmd.buffer, info);
+                this.emit('attSecurityRequired', this._address, info);
+            }
             originalOnAclStreamData.call(this, cid, data);
             return;
         }
@@ -177,6 +281,16 @@ function applyNobleHciPatch(gattPrototype) {
         }
         finally {
             startQueued(this);
+        }
+    };
+    proto.onAclStreamEncrypt = function (encrypt) {
+        if (!encrypt) {
+            return;
+        }
+        this._security = 'medium';
+        const pending = this._currentCommand?.buffer;
+        if (pending && awaitingEncryption.delete(pending)) {
+            this.writeAtt(pending);
         }
     };
     Object.defineProperty(proto, PATCHED, { value: true });

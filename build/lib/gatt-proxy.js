@@ -39,6 +39,18 @@ function requestedMtu(value) {
     }
     return Math.min(Math.max(n, noble_hci_patch_1.ATT_DEFAULT_MTU), noble_hci_patch_1.ATT_MAX_MTU);
 }
+/**
+ * True if only a new link can get the requested MTU: the link has less, and
+ * not because of the device, which accepted all that noble asked for.
+ */
+function needsNewLink(peripheral, requested) {
+    if (requested === undefined) {
+        return false;
+    }
+    const negotiated = linkMtu(peripheral);
+    const asked = Number((0, noble_hci_patch_1.getHciGatt)(peripheral)?._desired_mtu);
+    return negotiated < requested && !(negotiated < asked);
+}
 /** ATT MTU noble uses for the link of a connected peripheral. */
 function linkMtu(peripheral) {
     const n = Number((0, noble_hci_patch_1.getHciGatt)(peripheral)?._mtu ?? peripheral?.mtu);
@@ -68,6 +80,7 @@ class GattProxy {
     releaseTimer;
     constructor(host, timing = {}) {
         this.host = host;
+        this.counter = host.connectionIdOffset ?? 0;
         this.timing = { ...DEFAULT_SCAN_PAUSE, ...timing };
     }
     /** True while the proxy keeps the scan paused. */
@@ -107,6 +120,11 @@ class GattProxy {
             throw new Error(`A connect to ${address} is already in progress`);
         }
         this.connecting.add(address);
+        // A later default request must never inherit an expired explicit intent,
+        // even while this new request is still waiting for discovery.
+        if (mtu === undefined) {
+            this.host.clearRequestedMtu?.(address);
+        }
         try {
             for (const c of [...this.connections.values()]) {
                 if (c.address !== address) {
@@ -148,34 +166,63 @@ class GattProxy {
             this.connecting.delete(address);
         }
     }
-    async doConnect(owner, address, peripheral, connectMs, mtu) {
-        if (peripheral.state === 'connected') {
-            // No connection of ours uses this address (connect() checked that),
-            // yet noble holds a link: the controller reported an earlier
-            // connect as failed (e.g. HCI 0x02) and completed it a moment
-            // later, and noble adopted it. Use that link — connecting again
-            // would only fail with "Peripheral already connected". Its MTU
-            // was negotiated already and cannot change.
-            this.host.log.debug(`gatt: ${owner} takes over the open link to ${address}`);
-        }
-        else {
-            this.host.log.debug(`gatt: ${owner} connecting ${address}${mtu ? ` (MTU ${mtu})` : ''}...`);
+    async openLink(owner, address, peripheral, connectMs, mtu) {
+        this.host.log.debug(`gatt: ${owner} connecting ${address}${mtu ? ` (MTU ${mtu})` : ''}...`);
+        const settleMtu = this.host.rememberRequestedMtu?.(address, mtu, connectMs);
+        try {
             await this.withTimeout(
             // noble requests the MTU right after the link is up (default 256)
             Promise.resolve(peripheral.connectAsync(mtu ? { mtu } : undefined)), connectMs, `Connect timeout for ${address}`, () => peripheral.cancelConnect?.());
+            settleMtu?.(true);
         }
-        let discovered;
+        catch (e) {
+            // A failed native connect can still yield a late successful
+            // completion. Keep its explicit intent briefly, scoped to this address.
+            settleMtu?.(false);
+            throw e;
+        }
+    }
+    /** Service discovery of an open link; closes the link if it fails. */
+    async discover(address, peripheral) {
         try {
-            discovered = await this.withTimeout(Promise.resolve(peripheral.discoverAllServicesAndCharacteristicsAsync()), SERVICES_TIMEOUT_MS, `Service discovery timeout for ${address}`);
+            const discovered = await this.withTimeout(Promise.resolve(peripheral.discoverAllServicesAndCharacteristicsAsync()), SERVICES_TIMEOUT_MS, `Service discovery timeout for ${address}`);
+            return discovered ?? {};
         }
         catch (e) {
             await this.withTimeout(Promise.resolve(peripheral.disconnectAsync()), DISCONNECT_TIMEOUT_MS, 'disconnect timeout').catch(() => undefined);
             throw e;
         }
+    }
+    async doConnect(owner, address, peripheral, connectMs, mtu) {
+        let discovered;
+        if (peripheral.state === 'connected') {
+            // No connection of ours uses this address (connect() checked that),
+            // yet noble holds a link: the controller reported an earlier
+            // connect as failed (e.g. HCI 0x02) and completed it a moment
+            // later, and noble adopted it. Use that link — connecting again
+            // would only fail with "Peripheral already connected".
+            this.host.clearRequestedMtu?.(address);
+            this.host.log.debug(`gatt: ${owner} takes over the open link to ${address}`);
+            // Its MTU is negotiated once and cannot change. If noble asked for
+            // less than the owner wants, replace the link, once. The exchange
+            // can still be running; it is done after the service discovery.
+            if (!needsNewLink(peripheral, mtu)) {
+                discovered = await this.discover(address, peripheral);
+            }
+            if (needsNewLink(peripheral, mtu)) {
+                discovered = undefined;
+                this.host.log.debug(`gatt: the open link to ${address} has MTU ${linkMtu(peripheral)} instead of ${mtu}, connecting again`);
+                await this.withTimeout(Promise.resolve(peripheral.disconnectAsync()), DISCONNECT_TIMEOUT_MS, `Disconnect timeout for ${address}`);
+            }
+        }
+        if (!discovered) {
+            await this.openLink(owner, address, peripheral, connectMs, mtu);
+            discovered = await this.discover(address, peripheral);
+        }
         const id = `gatt${++this.counter}`;
         const characteristics = [];
         const chars = new Map();
-        for (const ch of discovered?.characteristics || []) {
+        for (const ch of discovered.characteristics || []) {
             const uuid = (0, uuid_1.normalizeUuid)(String(ch.uuid));
             const serviceUuid = (0, uuid_1.normalizeUuid)(String(ch._serviceUuid || ''));
             characteristics.push({
@@ -483,32 +530,61 @@ class GattProxy {
         const range = handleRange(gatt, ch);
         return new Promise((resolve, reject) => {
             let settled = false;
-            const onAttError = (_address, info) => {
-                const ours = !range ||
-                    (info.handle >= range.start && info.handle <= range.end) ||
-                    // an execute write may name no handle
-                    info.requestOpcode === ATT_OP_EXECUTE_WRITE_REQ;
-                if (!ours || settled) {
-                    return;
+            let pendingSecurity;
+            const ours = (info) => !range ||
+                (info.handle >= range.start && info.handle <= range.end) ||
+                // an execute write may name no handle
+                info.requestOpcode === ATT_OP_EXECUTE_WRITE_REQ;
+            const cleanup = (registered) => {
+                for (const [event, listener] of Object.entries(registered)) {
+                    gatt.removeListener(event, listener);
                 }
-                settled = true;
-                gatt.removeListener('attError', onAttError);
-                reject(new Error(`${(0, noble_hci_patch_1.attErrorText)(info.code)} on ${key}`));
             };
-            gatt.on('attError', onAttError);
-            fn().then(value => {
+            const listeners = {
+                attError: (_address, info) => {
+                    if (!ours(info) || settled) {
+                        return;
+                    }
+                    settled = true;
+                    cleanup(listeners);
+                    reject(new Error(`${(0, noble_hci_patch_1.attErrorText)(info.code)} on ${key}`));
+                },
+                attSecurityRequired: (_address, info) => {
+                    if (!settled && ours(info)) {
+                        pendingSecurity = info;
+                    }
+                },
+                attSecurityResolved: (_address, info) => {
+                    if (pendingSecurity === info) {
+                        pendingSecurity = undefined;
+                    }
+                },
+            };
+            for (const [event, listener] of Object.entries(listeners)) {
+                gatt.on(event, listener);
+            }
+            const onFailure = (e) => {
                 if (!settled) {
                     settled = true;
-                    gatt.removeListener('attError', onAttError);
-                    resolve(value);
+                    cleanup(listeners);
+                    const cause = e instanceof Error ? e : new Error(String(e));
+                    reject(pendingSecurity
+                        ? new Error(`${(0, noble_hci_patch_1.attErrorText)(pendingSecurity.code)} on ${key}`, { cause })
+                        : cause);
                 }
-            }, (e) => {
-                if (!settled) {
-                    settled = true;
-                    gatt.removeListener('attError', onAttError);
-                    reject(e instanceof Error ? e : new Error(String(e)));
-                }
-            });
+            };
+            try {
+                fn().then(value => {
+                    if (!settled) {
+                        settled = true;
+                        cleanup(listeners);
+                        resolve(value);
+                    }
+                }, onFailure);
+            }
+            catch (e) {
+                onFailure(e);
+            }
         });
     }
     op(owner, p, fn) {

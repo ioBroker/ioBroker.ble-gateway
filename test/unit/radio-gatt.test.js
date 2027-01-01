@@ -100,6 +100,25 @@ describe('RadioGatt', () => {
         expect(t.gatt.ownerOf(DEVICE)).to.deep.equal({ owner: 'matter.0', radio: 'a1b2c3d4e5f6' });
     });
 
+    it('reports exact-address work while a remote connect is pending and established', async () => {
+        const t = setup();
+        const pending = t.gatt.connect('matter.0', t.radio, { address: DEVICE });
+        expect(t.gatt.ownerOf(DEVICE)).to.equal(undefined);
+        expect(t.gatt.hasWorkFor(DEVICE.toUpperCase())).to.equal(true);
+        expect(t.gatt.hasWorkFor('aa:bb:cc:dd:ee:ff')).to.equal(false);
+        await tick();
+        expect(t.answer({ conn: 7, characteristics: CHARACTERISTICS, mtu: 247 })).to.equal(true);
+        await pending;
+        expect(t.gatt.hasWorkFor(DEVICE)).to.equal(true);
+        const pendingOther = t.gatt.connect('matter.0', t.radio, { address: 'aa:bb:cc:dd:ee:ff' });
+        expect(t.gatt.hasWorkFor('aa:bb:cc:dd:ee:ff')).to.equal(true);
+        await tick();
+        t.gatt.handleResult(t.radio, { req: t.pushes.at(-1).req, error: 'connect failed' });
+        await pendingOther.catch(() => undefined);
+        expect(t.gatt.hasWorkFor('aa:bb:cc:dd:ee:ff')).to.equal(false);
+        expect(t.gatt.hasWorkFor(DEVICE)).to.equal(true);
+    });
+
     it('carries the operations with the app’s connection number', async () => {
         const t = setup();
         const { connectionId } = await connected(t);

@@ -19,6 +19,19 @@
                     "label": "Bluetooth adapter",
                     "help": "Selects the Bluetooth controller by MAC address (BD_ADDR). MAC is stable across reboots, hciX numbering is not."
                 },
+                "enableBonding": {
+                    "newLine": true,
+                    "type": "checkbox",
+                    "xs": 12,
+                    "sm": 12,
+                    "md": 12,
+                    "lg": 12,
+                    "xl": 12,
+                    "default": false,
+                    "label": "Enable persistent BLE bonding",
+                    "help": "Allows clients to request persistent pairing through BlueZ on Linux. Temporarily pauses local scanning and GATT use; remote radios are unaffected. Disabled by default.",
+                    "hidden": "data.hciDevice === \"none\""
+                },
                 "scanDurationMs": {
                     "newLine": true,
                     "type": "number",

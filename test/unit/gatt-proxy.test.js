@@ -2,6 +2,7 @@
 const { EventEmitter } = require('node:events');
 const { expect } = require('chai');
 const { GattProxy } = require('../../build/lib/gatt-proxy');
+const { RecentMtuRequests } = require('../../build/lib/noble-hci-patch');
 const { normalizeUuid } = require('../../build/lib/uuid');
 
 const ADDRESS = 'aa:bb:cc:dd:ee:ff';
@@ -67,7 +68,7 @@ const timers = {
     delay: ms => new Promise(resolve => setTimeout(resolve, ms)),
 };
 
-function makeProxy(peripheral) {
+function makeProxy(peripheral, hostExtras = {}) {
     const sent = [];
     const host = {
         log: { info() {}, warn() {}, error() {}, debug() {} },
@@ -77,6 +78,7 @@ function makeProxy(peripheral) {
         resumeScan: async () => {},
         send: (instance, command, message) => sent.push({ instance, command, message }),
         onChange: () => {},
+        ...hostExtras,
     };
     const proxy = new GattProxy(host, { settleMs: 0, releaseDelayMs: 0, maxHoldMs: 0 });
     return { proxy, sent };
@@ -96,6 +98,64 @@ describe('GATT proxy', () => {
         await proxy.disconnectAll();
     });
 
+    it('returns a full inventory under the original service UUIDs', async () => {
+        let discoveryCalls = 0;
+        peripheral.discoverAllServicesAndCharacteristicsAsync = async () => {
+            discoveryCalls++;
+            return { characteristics: [peripheral.ch, { uuid: '2a00', _serviceUuid: '1800', properties: ['read'] }] };
+        };
+        const result = await proxy.connect(OWNER, { address: ADDRESS, mtu: 333 });
+        expect(discoveryCalls).to.equal(1);
+        expect(result.characteristics).to.deep.equal([
+            { serviceUuid: 'fff0', uuid: 'fff1', properties: ['read', 'write', 'writeWithoutResponse', 'notify'] },
+            { serviceUuid: '1800', uuid: '2a00', properties: ['read'] },
+        ]);
+    });
+
+    describe('late native MTU intent lifecycle', () => {
+        let recent;
+        beforeEach(() => {
+            recent = new RecentMtuRequests();
+            ({proxy, sent} = makeProxy(peripheral, {
+                rememberRequestedMtu: (address, mtu, ms) => recent.begin(address, mtu, ms),
+                clearRequestedMtu: address => recent.clear(address),
+            }));
+        });
+
+        it('retains the explicit request when native connect rejects and reports an adopted peer MTU', async () => {
+            peripheral.connectAsync = async options => {
+                expect(options).to.deep.equal({mtu: 333});
+                throw new Error('Unknown Connection Identifier (0x2)');
+            };
+            await proxy.connect(OWNER, {address: ADDRESS, mtu: 333}).then(
+                () => { throw new Error('must reject initial connection'); },
+                e => expect(e.message).to.include('Unknown Connection Identifier'),
+            );
+            expect(recent.take(ADDRESS)).to.equal(333); // initial ATT exchange in late link
+            peripheral.state = 'connected';
+            peripheral.gatt._mtu = 333;
+            const result = await proxy.connect(OWNER, {address: ADDRESS, mtu: 333});
+            expect(result.mtu).to.equal(333);
+            expect(recent.take(ADDRESS)).to.equal(undefined);
+        });
+
+        it('clears successful native requests', async () => {
+            await proxy.connect(OWNER, {address: ADDRESS, mtu: 333});
+            expect(recent.take(ADDRESS)).to.equal(undefined);
+        });
+
+        it('clears a previous explicit request before a later default request connects', async () => {
+            peripheral.connectAsync = async () => { throw new Error('Disconnected 62'); };
+            await proxy.connect(OWNER, {address: ADDRESS, mtu: 333}).catch(() => undefined);
+            peripheral.connectAsync = async options => {
+                expect(options).to.equal(undefined);
+                expect(recent.take(ADDRESS)).to.equal(undefined);
+                peripheral.state = 'connected';
+            };
+            await proxy.connect(OWNER, {address: ADDRESS});
+        });
+    });
+
     describe('MTU', () => {
         it('reports the MTU of the link and requests noble’s default without `mtu`', async () => {
             const r = await proxy.connect(OWNER, { address: ADDRESS });
@@ -110,6 +170,85 @@ describe('GATT proxy', () => {
             await proxy.disconnectAll();
             await proxy.connect(OWNER, { address: ADDRESS, mtu: '10' });
             expect(peripheral.connectOptions).to.deep.equal([{ mtu: 333 }, { mtu: 517 }, { mtu: 23 }]);
+        });
+
+        describe('of an open link that noble adopted', () => {
+            let calls;
+            beforeEach(() => {
+                calls = [];
+                peripheral.state = 'connected';
+                const { connectAsync, disconnectAsync, discoverAllServicesAndCharacteristicsAsync } = peripheral;
+                peripheral.connectAsync = async options => {
+                    calls.push('connect');
+                    await connectAsync(options);
+                    peripheral.gatt._desired_mtu = options?.mtu ?? 256;
+                    peripheral.gatt._mtu = Math.min(peripheral.gatt._desired_mtu, peripheral.max ?? 517);
+                };
+                peripheral.disconnectAsync = async () => {
+                    calls.push('disconnect');
+                    await disconnectAsync();
+                };
+                peripheral.discoverAllServicesAndCharacteristicsAsync = async () => {
+                    calls.push('discover');
+                    peripheral.onDiscover?.();
+                    return discoverAllServicesAndCharacteristicsAsync();
+                };
+            });
+            const link = (mtu, desired) => Object.assign(peripheral.gatt, { _mtu: mtu, _desired_mtu: desired });
+
+            it('replaces a link for which noble asked for less than requested', async () => {
+                link(256, 256);
+                const r = await proxy.connect(OWNER, { address: ADDRESS, mtu: 333 });
+                expect(calls).to.deep.equal(['disconnect', 'connect', 'discover']);
+                expect(peripheral.connectOptions).to.deep.equal([{ mtu: 333 }]);
+                expect(r.mtu).to.equal(333);
+                expect(proxy.size).to.equal(1);
+            });
+
+            it('replaces it only once and reports what the device accepts', async () => {
+                link(256, 256);
+                peripheral.max = 300;
+                const r = await proxy.connect(OWNER, { address: ADDRESS, mtu: 333 });
+                expect(calls).to.deep.equal(['disconnect', 'connect', 'discover']);
+                expect(r.mtu).to.equal(300);
+            });
+
+            it('waits for a running MTU exchange', async () => {
+                link(23, 256);
+                peripheral.onDiscover = () => {
+                    peripheral.onDiscover = undefined;
+                    peripheral.gatt._mtu = 256;
+                };
+                const r = await proxy.connect(OWNER, { address: ADDRESS, mtu: 333 });
+                expect(calls).to.deep.equal(['discover', 'disconnect', 'connect', 'discover']);
+                expect(r.mtu).to.equal(333);
+            });
+
+            it('keeps the link if the device is the limit, the MTU suffices or none was requested', async () => {
+                for (const [mtu, desired, requested] of [[185, 256, 333], [333, 333, 333], [256, 256, 200], [256, 256, undefined]]) {
+                    calls.length = 0;
+                    peripheral.state = 'connected';
+                    link(mtu, desired);
+                    const r = await proxy.connect(OWNER, { address: ADDRESS, mtu: requested });
+                    expect(calls).to.deep.equal(['discover']);
+                    expect(r.mtu).to.equal(mtu);
+                    await proxy.disconnectAll();
+                }
+            });
+
+            it('reports a failed second connect and leaves no connection behind', async () => {
+                link(256, 256);
+                peripheral.connectAsync = async () => {
+                    calls.push('connect');
+                    throw new Error('Disconnected 62');
+                };
+                await proxy.connect(OWNER, { address: ADDRESS, mtu: 333 }).then(
+                    () => { throw new Error('must reject'); },
+                    e => expect(e.message).to.equal('Disconnected 62'),
+                );
+                expect(calls).to.deep.equal(['disconnect', 'connect']);
+                expect(proxy.size).to.equal(0);
+            });
         });
 
         it('rejects an invalid MTU', async () => {
@@ -177,6 +316,56 @@ describe('GATT proxy', () => {
             await proxy.write(OWNER, { connectionId, characteristic: 'fff1', data: '01' });
             expect(peripheral.gatt.listenerCount('attError')).to.equal(0);
         });
+        it('reports the original security response on a failed encryption retry', async () => {
+            const { connectionId } = await proxy.connect(OWNER, { address: ADDRESS });
+            const failure = new Error('Write timed out');
+            peripheral.ch.writeResult = async () => {
+                peripheral.gatt.emit('attSecurityRequired', ADDRESS, { requestOpcode: 0x12, handle: 0x10, code: 0x05 });
+                throw failure;
+            };
+            let error;
+            try {
+                await proxy.write(OWNER, { connectionId, characteristic: 'fff1', data: '01' });
+            } catch (e) {
+                error = e;
+            }
+            expect(error?.message).to.equal('ATT error 0x05 (insufficient authentication) on fff1');
+            expect(error?.cause).to.equal(failure);
+            expect(peripheral.gatt.listenerCount('attSecurityRequired')).to.equal(0);
+            expect(peripheral.gatt.listenerCount('attSecurityResolved')).to.equal(0);
+            expect(peripheral.gatt.listenerCount('attError')).to.equal(0);
+        });
+
+        it('does not reject successful operations after an encryption retry', async () => {
+            const { connectionId } = await proxy.connect(OWNER, { address: ADDRESS });
+            peripheral.ch.writeResult = async () => {
+                peripheral.gatt.emit('attSecurityRequired', ADDRESS, { requestOpcode: 0x12, handle: 0x10, code: 0x08 });
+            };
+            await proxy.write(OWNER, { connectionId, characteristic: 'fff1', data: '01' });
+            expect(peripheral.gatt.listenerCount('attSecurityRequired')).to.equal(0);
+        });
+
+        for (const resolved of [true, false]) {
+            it(`does not mask a subsequent failure with a security error ${resolved ? 'of a resolved request' : 'on another characteristic'}`, async () => {
+                const { connectionId } = await proxy.connect(OWNER, { address: ADDRESS });
+                const failure = new Error('Other operation failed');
+                peripheral.ch.writeResult = async () => {
+                    const info = { requestOpcode: 0x12, handle: resolved ? 0x10 : 0x40, code: 0x0f };
+                    peripheral.gatt.emit('attSecurityRequired', ADDRESS, info);
+                    if (resolved) peripheral.gatt.emit('attSecurityResolved', ADDRESS, info);
+                    throw failure;
+                };
+                let error;
+                try {
+                    await proxy.write(OWNER, { connectionId, characteristic: 'fff1', data: '01' });
+                } catch (e) {
+                    error = e;
+                }
+                expect(error).to.equal(failure);
+                expect(peripheral.gatt.listenerCount('attSecurityRequired')).to.equal(0);
+            });
+        }
+
     });
 
     describe('passive subscribe', () => {

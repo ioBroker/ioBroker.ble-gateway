@@ -134,6 +134,11 @@ class RadioGatt {
         }
         return undefined;
     }
+    /** An established, connecting or queued remote link to this exact address. */
+    hasWorkFor(address) {
+        const key = address.toLowerCase();
+        return this.connecting.has(key) || this.ownerOf(key) !== undefined;
+    }
     countOf(radio) {
         let n = 0;
         for (const c of this.connections.values()) {

@@ -11,5 +11,7 @@
     "Show status": "Показати статус",
     "Shows the current controller state and active subscriptions.": "Показує поточний стан контролера та активні підписки.",
     "None - only remote radios (apps)": "Немає - лише віддалені радіоточки (застосунки)",
-    "Apps such as ioBroker.visu for Android can register as remote radios and deliver the advertisements they receive through the web adapter. Choose \"None\" to use only them, without a Bluetooth controller on this host.": "Застосунки, як-от ioBroker.visu для Android, можуть зареєструватися як віддалені радіоточки й передавати отримані оголошення через веб-адаптер. Виберіть «Немає», щоб використовувати лише їх, без Bluetooth-контролера на цьому хості."
+    "Apps such as ioBroker.visu for Android can register as remote radios and deliver the advertisements they receive through the web adapter. Choose \"None\" to use only them, without a Bluetooth controller on this host.": "Застосунки, як-от ioBroker.visu для Android, можуть зареєструватися як віддалені радіоточки й передавати отримані оголошення через веб-адаптер. Виберіть «Немає», щоб використовувати лише їх, без Bluetooth-контролера на цьому хості.",
+    "Enable persistent BLE bonding": "Увімкнути постійне сполучення BLE",
+    "Allows clients to request persistent pairing through BlueZ on Linux. Temporarily pauses local scanning and GATT use; remote radios are unaffected. Disabled by default.": "Дозволяє клієнтам запитувати постійне сполучення через BlueZ у Linux. Тимчасово призупиняє локальне сканування та використання GATT; віддалені радіомодулі не зачіпає. Вимкнено за замовчуванням."
 }

@@ -51,6 +51,9 @@ class FakeAdapter extends EventEmitter {
         return this.objects.get(id);
     }
     async subscribeStatesAsync() {}
+    async getForeignStateAsync() {
+        return { val: true };
+    }
     async subscribeForeignStatesAsync(id) {
         this.watched.add(id);
     }
@@ -83,6 +86,7 @@ function useFakeController() {
     });
     return async () => {
         const adapter = require(mainPath)({});
+        adapter.useIsolatedController = () => false; // fake in-process Noble fixture
         await adapter.options.ready();
         return adapter;
     };

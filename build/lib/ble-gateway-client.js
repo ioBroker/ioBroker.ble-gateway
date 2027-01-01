@@ -57,7 +57,7 @@
 // 'gattNotify', unexpected link loss as 'gattDisconnected' (see onDisconnect).
 // ---------------------------------------------------------------------------
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.BleGatewayClient = exports.BleGattConnection = exports.BleGatewayTimeoutError = void 0;
+exports.BleGatewayClient = exports.BleGattConnection = exports.BleGatewayRequestError = exports.BleGatewayTimeoutError = void 0;
 function isObject(v) {
     return typeof v === 'object' && v !== null;
 }
@@ -95,6 +95,9 @@ function normalizeUuid(u) {
     return s.length > 0 && s.length < 4 ? s.padStart(4, '0') : s;
 }
 const DEFAULT_REQUEST_TIMEOUT_MS = 10000;
+// The gateway's bounded pairing/handover can take up to 120 s. Allow cleanup and message transport margin.
+const BOND_REQUEST_TIMEOUT_MS = 150000;
+const MAC_ADDRESS = /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/i;
 // Two operations of 5 s each on the gateway, plus the way.
 const WRITE_AND_SUBSCRIBE_TIMEOUT_MS = 13000;
 // The gateway may wait up to 15 s for the controller to power on before it answers a subscribe.
@@ -109,6 +112,15 @@ const REPEAT_UNSUBSCRIBE_MS = 30000;
 class BleGatewayTimeoutError extends Error {
 }
 exports.BleGatewayTimeoutError = BleGatewayTimeoutError;
+/** A gateway error carrying its original machine-readable API code. */
+class BleGatewayRequestError extends Error {
+    code;
+    constructor(message, code) {
+        super(message);
+        this.code = code;
+    }
+}
+exports.BleGatewayRequestError = BleGatewayRequestError;
 /** An open GATT connection held by the gateway on behalf of this adapter. */
 class BleGattConnection {
     id;
@@ -385,6 +397,79 @@ class BleGatewayClient {
         this.gattConnections.set(conn.id, conn);
         return conn;
     }
+    /** Query persistent bonding status without scanning or changing settings. Older gateways reject as unavailable. */
+    async gattBondingStatus(address) {
+        if (typeof address !== 'string' || !MAC_ADDRESS.test(address)) {
+            throw new BleGatewayRequestError('Invalid Bluetooth address', 'INVALID_ADDRESS');
+        }
+        await this.requireBondingFeature('gattBondingStatus');
+        this.assertBondingAvailable();
+        const result = await this.request('gattBondingStatus', { address: address.toLowerCase() });
+        if (!isObject(result) ||
+            result.ok !== true ||
+            typeof result.paired !== 'boolean' ||
+            typeof result.bonded !== 'boolean') {
+            throw new BleGatewayRequestError('Invalid or unavailable bonding status response', 'BONDING_UNAVAILABLE');
+        }
+        return { ok: true, paired: result.paired, bonded: result.bonded };
+    }
+    /**
+     * Request persistent bonding of an exact, recently advertised local device.
+     * Requires explicit confirmation by the caller. The gateway independently verifies authorization,
+     * recent local discovery evidence, controller availability and the persistent bond. A timeout does
+     * not establish success; this method never retries a state-changing request automatically.
+     *
+     * @param address The exact advertised Bluetooth address.
+     * @param options Explicit confirmation and optional scoped pairing permissions.
+     */
+    async gattBond(address, options) {
+        // Snapshot the scoped confirmation before asynchronous capability negotiation.
+        const { confirm, name, allowTemporaryPairable } = options ?? {};
+        if (typeof address !== 'string' ||
+            !MAC_ADDRESS.test(address) ||
+            confirm !== true ||
+            (name !== undefined && (typeof name !== 'string' || !name))) {
+            throw new BleGatewayRequestError('Exact Bluetooth address and explicit confirmation required', 'BONDING_NOT_AUTHORIZED');
+        }
+        const payload = {
+            address: address.toLowerCase(),
+            confirm: true,
+            ...(name !== undefined ? { name } : {}),
+            ...(allowTemporaryPairable === true ? { allowTemporaryPairable: true } : {}),
+        };
+        await this.requireBondingFeature('gattBonding');
+        this.assertBondingAvailable();
+        const result = await this.request('gattBond', payload, BOND_REQUEST_TIMEOUT_MS);
+        if (!isObject(result) ||
+            result.ok !== true ||
+            result.paired !== true ||
+            result.bonded !== true ||
+            typeof result.newlyBonded !== 'boolean') {
+            throw new BleGatewayRequestError('Persistent bond was not verified', 'BONDING_FAILED');
+        }
+        return { ok: true, paired: true, bonded: true, newlyBonded: result.newlyBonded };
+    }
+    assertBondingAvailable() {
+        if (!this.gatewayAlive || this.destroyed) {
+            throw new BleGatewayRequestError(`${this.gateway} is not running`, 'BONDING_UNAVAILABLE');
+        }
+    }
+    /** Check only the new bonding API capabilities, never the existing GATT methods. */
+    async requireBondingFeature(feature) {
+        if (this.destroyed) {
+            throw new BleGatewayRequestError('BLE gateway client is closed', 'BONDING_UNAVAILABLE');
+        }
+        await this.ensureWatching();
+        this.assertBondingAvailable();
+        const status = await this.request('getStatus', {});
+        if (this.destroyed ||
+            !this.gatewayAlive ||
+            !isObject(status) ||
+            !Array.isArray(status.features) ||
+            !status.features.includes(feature)) {
+            throw new BleGatewayRequestError(`${this.gateway} does not offer ${feature}`, 'BONDING_UNAVAILABLE');
+        }
+    }
     /**
      * Send a command to the gateway and wait for its answer. Rejects if the
      * gateway answers `{ error }` or does not answer within `timeoutMs`.
@@ -412,7 +497,10 @@ class BleGatewayClient {
                     reject(res);
                 }
                 else if (r && typeof r === 'object' && r.error) {
-                    reject(new Error(typeof r.error === 'string' ? r.error : JSON.stringify(r.error)));
+                    const message = typeof r.error === 'string' ? r.error : JSON.stringify(r.error);
+                    reject(typeof r.code === 'string'
+                        ? new BleGatewayRequestError(message, r.code)
+                        : new Error(message));
                 }
                 else {
                     resolve(res);

@@ -56,6 +56,15 @@ const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
 /** Canonical base64: groups of four characters, padded. */
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
+/** What a radio, or a gateway of another adapter, can do as a GATT client. */
+export interface GattOffer {
+    /** It connects devices. */
+    gatt: boolean;
+    maxConnections: number;
+    /** It writes and subscribes in one operation. */
+    writeAndSubscribe: boolean;
+}
+
 /** What an app says about itself when it registers. */
 export interface RadioHello {
     /** Stable id of the device, 1 to 64 letters, digits, "_" or "-" (not "local"). */
@@ -81,7 +90,7 @@ export interface RadioHello {
 }
 
 /** A registered radio. */
-export interface RemoteRadio {
+export interface RemoteRadio extends GattOffer {
     id: string;
     name: string;
     device: string;
@@ -96,13 +105,8 @@ export interface RemoteRadio {
     lastSeen: number;
     /** Advertisements received since the registration. */
     advertisements: number;
-    /** The radio offers GATT connections (it said so and sent a key). */
-    gatt: boolean;
     /** SHA-256 of its key, hex; empty without one. */
     keyHash: string;
-    maxConnections: number;
-    /** The app writes and subscribes in one operation. */
-    writeAndSubscribe: boolean;
 }
 
 /** A radio as `getStatus` lists it - without its token. */
@@ -155,6 +159,21 @@ export function instanceOf(from: string | undefined): string {
     return s.startsWith('system.adapter.') ? s.slice('system.adapter.'.length) : s;
 }
 
+/**
+ * What a `hello` or a `gateway:announce` offers.
+ *
+ * @param h the message
+ * @param gatt whether the sender may connect devices at all
+ */
+export function parseGattOffer(h: Record<string, unknown>, gatt = h.gatt === true): GattOffer {
+    const max = Number(h.maxConnections);
+    return {
+        gatt,
+        maxConnections: Number.isInteger(max) && max > 0 ? Math.min(max, 16) : DEFAULT_RADIO_CONNECTIONS,
+        writeAndSubscribe: gatt && h.writeAndSubscribe === true,
+    };
+}
+
 export class RadioRegistry {
     private readonly radios = new Map<string, RemoteRadio>();
 
@@ -186,20 +205,15 @@ export class RadioRegistry {
         const device = text(h.device, 128);
         const app = text(h.app, 64);
         const keyHash = typeof h.key === 'string' && RADIO_KEY_RE.test(h.key) ? hashKey(h.key) : '';
-        const gatt = h.gatt === true && !!keyHash;
-        const max = Number(h.maxConnections);
-        const maxConnections = Number.isInteger(max) && max > 0 ? Math.min(max, 16) : DEFAULT_RADIO_CONNECTIONS;
-        const writeAndSubscribe = gatt && h.writeAndSubscribe === true;
+        const offer = parseGattOffer(h, h.gatt === true && !!keyHash);
         const existing = this.radios.get(id);
         if (existing && existing.clientId === clientId) {
             existing.lastSeen = now;
             existing.name = name;
             existing.device = device;
             existing.app = app;
-            existing.gatt = gatt;
             existing.keyHash = keyHash;
-            existing.maxConnections = maxConnections;
-            existing.writeAndSubscribe = writeAndSubscribe;
+            Object.assign(existing, offer);
             return { radio: existing, isNew: false };
         }
         const radio: RemoteRadio = {
@@ -213,10 +227,8 @@ export class RadioRegistry {
             since: now,
             lastSeen: now,
             advertisements: 0,
-            gatt,
             keyHash,
-            maxConnections,
-            writeAndSubscribe,
+            ...offer,
         };
         this.radios.set(id, radio);
         return existing ? { radio, isNew: false, replaced: existing } : { radio, isNew: true };
@@ -400,7 +412,6 @@ export const RADIO_PREFERENCE_DB = 10;
 export interface HeardEntry {
     rssi: number;
     ts: number;
-    addressType: string;
 }
 
 /** The choice for a gattConnect without `radio`. */

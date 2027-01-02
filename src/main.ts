@@ -46,12 +46,15 @@ import {
     type RemoteRadio,
 } from './lib/radios';
 import { type GattRadio, noWriteAndSubscribe, RadioGatt } from './lib/radio-gatt';
-import { GATEWAY_CONNECTION_STATE, GATEWAY_NOTIFICATION, SupplierGatt } from './lib/supplier-gatt';
 import { packetsOf } from './lib/ad-parser';
 import { DuplicateFilter } from './lib/duplicate-filter';
 import {
     GATEWAY_ADVERTISEMENTS,
     GATEWAY_ANNOUNCE,
+    GATEWAY_DISCONNECTED,
+    GATEWAY_GATT,
+    GATEWAY_NOTIFY,
+    GATEWAY_RESULT,
     type GatewayInfo,
     isSupplierId,
     SUPPLIER_CHECK_MS,
@@ -334,9 +337,6 @@ class BleGatewayAdapter extends Adapter {
     // Receivers of other adapters, e.g. ESPHome Bluetooth proxies (see lib/suppliers.ts).
     private readonly suppliers = new SupplierRegistry();
     private readonly duplicates = new DuplicateFilter();
-    private readonly supplierGatt: SupplierGatt;
-    // Tells suppliers whether the gateway restarted since they connected something.
-    private readonly epoch = Date.now();
     private supplierTimer: ioBroker.Interval | undefined;
     // The state writes of the suppliers, one after another.
     private supplierWrites: Promise<void> = Promise.resolve();
@@ -396,34 +396,6 @@ class BleGatewayAdapter extends Adapter {
             send: (instance, command, message) => this.sendTo(instance, command, message),
             onChange: () => this.connectionsChanged(),
         });
-        this.supplierGatt = new SupplierGatt({
-            epoch: this.epoch,
-            send: (instance, command, message, callback) => this.sendTo(instance, command, message, callback),
-            addressType: (radio, address) => this.addressTypeOf(radio, address),
-            result: (id, payload) => this.radioGatt.handleResult({ id }, payload),
-            notify: (id, payload) => this.radioGatt.handleNotify({ id }, payload),
-            disconnected: (id, payload) => this.radioGatt.handleDisconnected({ id }, payload),
-        });
-    }
-
-    // Who carries out GATT commands: a remote radio or the gateway of a supplier.
-    private gattRadio(id: string): GattRadio | undefined {
-        return isSupplierId(id) ? this.suppliers.radio(id) : this.radios.get(id);
-    }
-
-    private pushGatt(radio: GattRadio, data: Record<string, unknown>): void {
-        if ('clientId' in radio) {
-            this.pushToRadio(radio, data);
-        } else {
-            void this.supplierGatt.push(radio.id, data);
-        }
-    }
-
-    // As the receiver that connects reported it, else any other; "public" if nobody knows.
-    private addressTypeOf(radio: string, address: string): 'public' | 'random' {
-        const heard = this.heard.get(address);
-        const types = [heard?.get(radio), ...(heard?.values() || [])].map(h => h?.addressType);
-        return types.find(t => t === 'public' || t === 'random') || 'public';
     }
 
     private connectionsChanged(): void {
@@ -1267,7 +1239,7 @@ class BleGatewayAdapter extends Adapter {
             heard = new Map();
             this.heard.set(adv.address, heard);
         }
-        heard.set(radio, { rssi: adv.rssi, ts: Date.now(), addressType: adv.addressType });
+        heard.set(radio, { rssi: adv.rssi, ts: Date.now() });
         const waiting = this.radioWaiters.get(adv.address);
         if (waiting) {
             for (const w of [...waiting]) {
@@ -1430,13 +1402,12 @@ class BleGatewayAdapter extends Adapter {
             case GATEWAY_ANNOUNCE:
                 await this.handleGatewayAnnounce(obj);
                 break;
-            case GATEWAY_CONNECTION_STATE:
-            case GATEWAY_NOTIFICATION:
-                this.handleGatewayGattMessage(obj);
-                break;
             case RADIO_RESULT:
             case RADIO_NOTIFY:
             case RADIO_DISCONNECTED:
+            case GATEWAY_RESULT:
+            case GATEWAY_NOTIFY:
+            case GATEWAY_DISCONNECTED:
                 this.handleRadioGattMessage(obj);
                 break;
             case 'getStatus':
@@ -1817,7 +1788,8 @@ class BleGatewayAdapter extends Adapter {
         reply({ ok: true, accepted: parsed.advertisements.length, rejected: parsed.rejected });
     }
 
-    // `radio:result`, `radio:notify` and `radio:disconnected` of a radio (see lib/radio-gatt.ts).
+    // `radio:result`, `radio:notify` and `radio:disconnected` of a radio, and the same of the receiver
+    // of another adapter as `gateway:…` (see lib/radio-gatt.ts).
     private handleRadioGattMessage(obj: ioBroker.Message): void {
         const reply = (payload: Record<string, unknown>): void => {
             if (obj.callback) {
@@ -1825,14 +1797,18 @@ class BleGatewayAdapter extends Adapter {
             }
         };
         const msg = (obj.message && typeof obj.message === 'object' ? obj.message : {}) as Record<string, unknown>;
-        const radio = this.radioOf(obj, msg.token);
+        const app = this.radioOf(obj, msg.token);
+        if (app) {
+            app.lastSeen = Date.now();
+        }
+        const radio = app || this.suppliers.senderOf(instanceOf(obj.from), msg.gatewayId);
         if (!radio) {
             reply({ error: 'Unknown radio - register again', code: 'UNREGISTERED' });
             return;
         }
-        radio.lastSeen = Date.now();
         switch (obj.command) {
             case RADIO_RESULT:
+            case GATEWAY_RESULT:
                 if (this.radioGatt.handleResult(radio, msg)) {
                     reply({ ok: true });
                 } else {
@@ -1841,9 +1817,11 @@ class BleGatewayAdapter extends Adapter {
                 }
                 return;
             case RADIO_NOTIFY:
+            case GATEWAY_NOTIFY:
                 this.radioGatt.handleNotify(radio, msg);
                 break;
             case RADIO_DISCONNECTED:
+            case GATEWAY_DISCONNECTED:
                 this.radioGatt.handleDisconnected(radio, msg);
                 break;
         }
@@ -1869,31 +1847,18 @@ class BleGatewayAdapter extends Adapter {
         }
     }
 
-    // `gateway:announce` of a supplier: which of its gateways can connect devices.
+    // `gateway:announce` of a supplier: whether one of its gateways connects devices.
     private async handleGatewayAnnounce(obj: ioBroker.Message): Promise<void> {
         const sender = instanceOf(obj.from);
-        const { response, cameOnline, newlyConnecting } = this.suppliers.announce(sender, obj.message, this.epoch);
+        const { response, id, cameOnline, newlyConnects } = this.suppliers.announce(sender, obj.message);
         if (obj.callback) {
             this.sendTo(obj.from, obj.command, response, obj.callback);
         }
-        for (const id of newlyConnecting) {
+        if (id && newlyConnects) {
             this.log.info(`Gateway ${id} connects devices`);
         }
-        for (const id of cameOnline) {
+        if (id && cameOnline) {
             await this.supplierOnline(sender, id);
-        }
-    }
-
-    // `gateway:notification` and `gateway:connectionState` of a supplier (see lib/supplier-gatt.ts).
-    private handleGatewayGattMessage(obj: ioBroker.Message): void {
-        const sender = instanceOf(obj.from);
-        const valid =
-            obj.command === GATEWAY_NOTIFICATION
-                ? this.supplierGatt.handleNotification(sender, obj.message)
-                : this.supplierGatt.handleConnectionState(sender, obj.message);
-        if (obj.callback) {
-            const answer = valid ? { ok: true } : { error: `Invalid ${obj.command}`, code: 'INVALID_PAYLOAD' };
-            this.sendTo(obj.from, obj.command, answer, obj.callback);
         }
     }
 
@@ -1907,7 +1872,6 @@ class BleGatewayAdapter extends Adapter {
     private async suppliersGone(gone: GatewayInfo[], reason: string): Promise<void> {
         for (const gateway of gone) {
             this.log.info(`Gateway ${gateway.id} is offline (${reason})`);
-            this.supplierGatt.forget(gateway.id);
             this.radioGatt.dropRadio(gateway.id, `gateway ${gateway.id} is offline (${reason})`, false);
             await this.supplierStates(gateway);
         }
@@ -1978,29 +1942,25 @@ class BleGatewayAdapter extends Adapter {
     // Why a radio cannot connect devices (or not one that needs a write and
     // subscribe in one step), or undefined if it can.
     private radioRefusal(radioId: string, address: string, writeAndSubscribe: boolean): string | undefined {
-        if (isSupplierId(radioId)) {
-            const gateway = this.suppliers.get(radioId);
-            if (!gateway?.connected) {
-                return `Gateway ${radioId} is not connected`;
-            }
-            if (!gateway.connect) {
-                return `Gateway ${radioId} does not connect devices`;
-            }
-            // A reconnect of the same device frees its slot first
-            if (gateway.freeSlots === 0 && this.radioGatt.ownerOf(address)?.radio !== radioId) {
-                return `Gateway ${radioId} has no free connection slot`;
-            }
-            return writeAndSubscribe ? noWriteAndSubscribe(radioId) : undefined;
-        }
-        const radio = this.radios.get(radioId);
+        const radio = this.gattRadio(radioId);
         if (!radio) {
             return `Radio ${radioId} is not connected`;
         }
-        if (!radio.gatt) {
-            return `Radio ${radioId} does not connect devices (switched off in the app, or an app without that)`;
-        }
-        if (!this.gattAllowed.has(radioId)) {
-            return `Radio ${radioId} is not allowed to connect devices (radios.${radioId}.allowGatt)`;
+        if ('clientId' in radio) {
+            if (!radio.gatt) {
+                return `Radio ${radioId} does not connect devices (switched off in the app, or an app without that)`;
+            }
+            if (!this.gattAllowed.has(radioId)) {
+                return `Radio ${radioId} is not allowed to connect devices (radios.${radioId}.allowGatt)`;
+            }
+        } else {
+            if (!radio.gatt) {
+                return `Gateway ${radioId} does not connect devices`;
+            }
+            // A reconnect of the same device frees its connection first
+            if (radio.freeConnections === 0 && this.radioGatt.ownerOf(address)?.radio !== radioId) {
+                return `Gateway ${radioId} has no free connection`;
+            }
         }
         if (writeAndSubscribe && !radio.writeAndSubscribe) {
             return noWriteAndSubscribe(radioId);
@@ -2034,7 +1994,7 @@ class BleGatewayAdapter extends Adapter {
         }
         // That a gateway which only delivers advertisements heard the device must not end the wait for a radio
         const heard = new Map(
-            [...(this.heard.get(address) || [])].filter(([r]) => !isSupplierId(r) || this.suppliers.get(r)?.connect),
+            [...(this.heard.get(address) || [])].filter(([r]) => !isSupplierId(r) || this.suppliers.get(r)?.gatt),
         );
         const choice = chooseRadio(heard, Date.now(), local, r => this.radioRefusal(r, address, writeAndSubscribe));
         if (!('refusals' in choice)) {
@@ -2183,6 +2143,23 @@ class BleGatewayAdapter extends Adapter {
     }
 
     // A message to the app of a radio, through its web adapter's socket.
+    // Who connects devices under this id: a remote radio, or the receiver of another adapter while it is online.
+    private gattRadio(id: string): GattRadio | undefined {
+        if (!isSupplierId(id)) {
+            return this.radios.get(id);
+        }
+        const gateway = this.suppliers.get(id);
+        return gateway?.connected ? gateway : undefined;
+    }
+
+    private pushGatt(radio: GattRadio, d: Record<string, unknown>): void {
+        if ('clientId' in radio) {
+            this.pushToRadio(radio, d);
+        } else {
+            this.sendTo(radio.sender, GATEWAY_GATT, { gatewayId: radio.gatewayId, ...d });
+        }
+    }
+
     private pushToRadio(radio: RemoteRadio, d: Record<string, unknown>): void {
         this.sendToUI({ clientId: radio.clientId, data: d }).catch(e =>
             this.log.debug(`Message to radio ${radio.id}: ${(e as Error).message}`),

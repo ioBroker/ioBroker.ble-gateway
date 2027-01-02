@@ -13,39 +13,47 @@
 // message for SUPPLIER_TIMEOUT_MS is offline, and so are all gateways of an
 // instance that stops.
 //
-// A gateway that can connect devices is announced, again and again as a sign of life:
+// A gateway that connects devices says so, with the fields of a remote radio's
+// `hello`, and then works like one (see radio-gatt.ts):
 //
-//   supplier → gateway  sendTo('ble-gateway.0', 'gateway:announce',
-//                              { protocol, gateways: [{ gatewayId, connect, freeSlots?, slotLimit? }] })
-//                       ← { ok: true, protocol, epoch } or { error, code }
-//
-// The connections themselves are in supplier-gatt.ts.
+//   supplier → gateway  'gateway:announce' { gatewayId, gatt, maxConnections?, freeConnections?, writeAndSubscribe? }
+//                       ← { ok: true } or { error, code: 'INVALID_PAYLOAD' }
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.SupplierRegistry = exports.SUPPLIER_CHECK_MS = exports.SUPPLIER_TIMEOUT_MS = exports.GATEWAY_PROTOCOL = exports.GATEWAY_ANNOUNCE = exports.GATEWAY_ADVERTISEMENTS = void 0;
+exports.SupplierRegistry = exports.SUPPLIER_CHECK_MS = exports.SUPPLIER_TIMEOUT_MS = exports.GATEWAY_DISCONNECTED = exports.GATEWAY_NOTIFY = exports.GATEWAY_RESULT = exports.GATEWAY_GATT = exports.GATEWAY_ANNOUNCE = exports.GATEWAY_ADVERTISEMENTS = void 0;
 exports.isSupplierId = isSupplierId;
 exports.parseGatewayAdvertisements = parseGatewayAdvertisements;
-exports.parseGatewayAnnounce = parseGatewayAnnounce;
 exports.supplierObjectId = supplierObjectId;
 const node_crypto_1 = require("node:crypto");
 const radios_1 = require("./radios");
 /** Advertisements of a supplier (supplier → gateway). */
 exports.GATEWAY_ADVERTISEMENTS = 'gateway:advertisements';
-/** Which gateways of a supplier can connect devices (supplier → gateway). */
+/** What a gateway can do as a GATT client (supplier → gateway). */
 exports.GATEWAY_ANNOUNCE = 'gateway:announce';
-/** The only protocol of `gateway:announce`. */
-exports.GATEWAY_PROTOCOL = 'ble-gateway/1';
+/** A GATT command (gateway → supplier). */
+exports.GATEWAY_GATT = 'gateway:gatt';
+/** The answer to a GATT command (supplier → gateway). */
+exports.GATEWAY_RESULT = 'gateway:result';
+/** A notification or indication (supplier → gateway). */
+exports.GATEWAY_NOTIFY = 'gateway:notify';
+/** A GATT link dropped (supplier → gateway). */
+exports.GATEWAY_DISCONNECTED = 'gateway:disconnected';
 /** A gateway that sent nothing for this long is offline. */
 exports.SUPPLIER_TIMEOUT_MS = 60000;
 /** How often the gateways are checked for that. */
 exports.SUPPLIER_CHECK_MS = 5000;
-/** At most this many gateways in one `gateway:announce`. */
-const MAX_ANNOUNCED = 100;
-/** Connections of a gateway that does not say how many it can hold. */
-const DEFAULT_SLOTS = 16;
 const GATEWAY_ID_RE = /^[A-Za-z0-9_.-]{1,64}$/;
-const INVALID_GATEWAY_ID = '"gatewayId" must consist of 1 to 64 letters, digits, "_", "-" or "."';
 function invalid(error) {
     return { error, code: 'INVALID_PAYLOAD' };
+}
+/** The `gatewayId` of a message, if it is valid. */
+function parseGatewayId(payload) {
+    if (payload == null || typeof payload !== 'object') {
+        return invalid('The message must be an object');
+    }
+    const { gatewayId } = payload;
+    return typeof gatewayId === 'string' && GATEWAY_ID_RE.test(gatewayId)
+        ? { gatewayId }
+        : invalid('"gatewayId" must consist of 1 to 64 letters, digits, "_", "-" or "."');
 }
 /**
  * Whether a radio (see `BlePacket.radio`) is the gateway of a supplier.
@@ -62,50 +70,12 @@ function isSupplierId(radio) {
  * @param payload the message as received
  */
 function parseGatewayAdvertisements(payload) {
-    if (payload == null || typeof payload !== 'object') {
-        return invalid('The message must be an object');
+    const id = parseGatewayId(payload);
+    if ('error' in id) {
+        return id;
     }
-    const { gatewayId, items } = payload;
-    if (typeof gatewayId !== 'string' || !GATEWAY_ID_RE.test(gatewayId)) {
-        return invalid(INVALID_GATEWAY_ID);
-    }
-    const parsed = (0, radios_1.parseItems)(items);
-    return 'error' in parsed ? parsed : { gatewayId, ...parsed };
-}
-function isCount(value) {
-    return value === undefined || (Number.isInteger(value) && value >= 0);
-}
-/**
- * Validates a `gateway:announce` message.
- *
- * @param payload the message as received
- */
-function parseGatewayAnnounce(payload) {
-    if (payload == null || typeof payload !== 'object') {
-        return invalid('The message must be an object');
-    }
-    const { protocol, gateways: list } = payload;
-    if (protocol !== exports.GATEWAY_PROTOCOL) {
-        return { error: `Only the protocol "${exports.GATEWAY_PROTOCOL}" is supported`, code: 'UNSUPPORTED_PROTOCOL' };
-    }
-    if (!Array.isArray(list) || list.length > MAX_ANNOUNCED) {
-        return invalid(`"gateways" must be an array of at most ${MAX_ANNOUNCED} gateways`);
-    }
-    const gateways = new Map();
-    for (const entry of list) {
-        const { gatewayId, connect, freeSlots, slotLimit } = (entry || {});
-        if (typeof gatewayId !== 'string' || !GATEWAY_ID_RE.test(gatewayId)) {
-            return invalid(INVALID_GATEWAY_ID);
-        }
-        if (typeof connect !== 'boolean') {
-            return invalid(`"connect" of ${gatewayId} must be true or false`);
-        }
-        if (!isCount(freeSlots) || !isCount(slotLimit)) {
-            return invalid(`"freeSlots" and "slotLimit" of ${gatewayId} must be whole numbers from 0`);
-        }
-        gateways.set(gatewayId, { connect, freeSlots, slotLimit });
-    }
-    return { gateways };
+    const parsed = (0, radios_1.parseItems)(payload.items);
+    return 'error' in parsed ? parsed : { ...id, ...parsed };
 }
 /** Knows the gateways of all suppliers that sent something since the adapter started. */
 class SupplierRegistry {
@@ -151,34 +121,36 @@ class SupplierRegistry {
      *
      * @param sender the sending instance, e.g. "esphome.0"
      * @param payload the message as received
-     * @param epoch when this adapter started
      * @param now the current time
      */
-    announce(sender, payload, epoch, now = Date.now()) {
-        const parsed = parseGatewayAnnounce(payload);
+    announce(sender, payload, now = Date.now()) {
+        const parsed = parseGatewayId(payload);
         if ('error' in parsed) {
-            return { response: parsed, cameOnline: [], newlyConnecting: [] };
+            return { response: parsed, cameOnline: false, newlyConnects: false };
         }
-        const cameOnline = [];
-        const newlyConnecting = [];
-        for (const [gatewayId, capabilities] of parsed.gateways) {
-            const { gateway, cameOnline: isNew } = this.heardFrom(sender, gatewayId, now);
-            if (isNew) {
-                cameOnline.push(gateway.id);
-            }
-            if (capabilities.connect && !gateway.connect) {
-                newlyConnecting.push(gateway.id);
-            }
-            Object.assign(gateway, capabilities);
-        }
-        return { response: { ok: true, protocol: exports.GATEWAY_PROTOCOL, epoch }, cameOnline, newlyConnecting };
+        const message = payload;
+        const { gateway, cameOnline } = this.heardFrom(sender, parsed.gatewayId, now);
+        const before = gateway.gatt;
+        const free = message.freeConnections;
+        Object.assign(gateway, (0, radios_1.parseGattOffer)(message), {
+            freeConnections: Number.isInteger(free) ? free : undefined,
+        });
+        return { response: { ok: true }, id: gateway.id, cameOnline, newlyConnects: gateway.gatt && !before };
     }
-    /** A gateway for GATT commands, as long as it is online. */
-    radio(id) {
-        const gateway = this.gateways.get(id);
-        return gateway?.connected
-            ? { id, maxConnections: gateway.slotLimit ?? DEFAULT_SLOTS, writeAndSubscribe: false }
-            : undefined;
+    /**
+     * The gateway a message about GATT is from, if it is online. The message is a sign of life.
+     *
+     * @param sender the sending instance, e.g. "esphome.0"
+     * @param gatewayId its id within that instance
+     * @param now the current time
+     */
+    senderOf(sender, gatewayId, now = Date.now()) {
+        const gateway = this.gateways.get(`${sender}:${String(gatewayId)}`);
+        if (!gateway?.connected) {
+            return undefined;
+        }
+        gateway.lastMessage = now;
+        return gateway;
     }
     /** Counts a packet of a gateway that was skipped because another receiver delivered it first. */
     countDuplicate(id) {
@@ -199,7 +171,6 @@ class SupplierRegistry {
     info() {
         return [...this.gateways.values()].map(({ lastMessage: _lastMessage, ...info }) => ({ ...info }));
     }
-    // Any message of a gateway: it is there.
     heardFrom(sender, gatewayId, now) {
         const id = `${sender}:${gatewayId}`;
         let gateway = this.gateways.get(id);
@@ -207,11 +178,12 @@ class SupplierRegistry {
             gateway = {
                 id,
                 sender,
+                gatewayId,
                 connected: false,
                 advertisements: 0,
                 duplicates: 0,
-                connect: false,
                 lastMessage: now,
+                ...(0, radios_1.parseGattOffer)({}),
             };
             this.gateways.set(id, gateway);
         }
@@ -223,8 +195,8 @@ class SupplierRegistry {
     disconnect(gone) {
         const list = [...this.gateways.values()].filter(g => g.connected && gone(g));
         for (const g of list) {
-            // What it can do is announced again when it is back
-            Object.assign(g, { connected: false, connect: false, freeSlots: undefined, slotLimit: undefined });
+            g.connected = false;
+            g.gatt = false; // announced again when it is back
         }
         return list;
     }

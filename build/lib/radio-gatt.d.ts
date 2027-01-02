@@ -1,6 +1,6 @@
 import type { AdapterTimers } from './timers';
 import type { RemoteRadio } from './radios';
-import { type SupplierRadio } from './suppliers';
+import { type GatewayInfo } from './suppliers';
 import type { GattCharPayload, GattConnectPayload, GattConnectResult, GattConnectionInfo, GattDescriptorPayload, GattDescriptorWritePayload, GattSubscribePayload, GattWriteAndSubscribePayload, GattWritePayload } from '../types';
 interface MinimalLogger {
     info(msg: string): void;
@@ -9,14 +9,14 @@ interface MinimalLogger {
     debug(msg: string): void;
 }
 /** Who carries out the commands: an app, or the receiver of another adapter. */
-export type GattRadio = RemoteRadio | SupplierRadio;
+export type GattRadio = RemoteRadio | GatewayInfo;
 /** What the radio GATT needs from the gateway. */
 export interface RadioGattHost {
     log: MinimalLogger;
     timers: AdapterTimers;
-    /** The registered radio, or the gateway of a supplier, of an id. */
+    /** The registered radio, or the receiver of another adapter that is online, of an id. */
     radio(id: string): GattRadio | undefined;
-    /** Send a command to the app of a radio, or have it carried out by a supplier (supplier-gatt.ts). */
+    /** Send a command to the app of a radio, or to the adapter of a receiver. */
     push(radio: GattRadio, data: Record<string, unknown>): void;
     /** Push a message to an instance (the owner of a connection). */
     send(instance: string, command: string, message: unknown): void;
@@ -88,21 +88,21 @@ export declare class RadioGatt {
      * @param radio the radio that sent it
      * @param payload the message
      */
-    handleResult(radio: Pick<GattRadio, 'id'>, payload: Record<string, unknown>): boolean;
+    handleResult(radio: GattRadio, payload: Record<string, unknown>): boolean;
     /**
      * `radio:notify`: a notification or indication for the owner of the connection.
      *
      * @param radio the radio that sent it
      * @param payload the message
      */
-    handleNotify(radio: Pick<GattRadio, 'id'>, payload: Record<string, unknown>): void;
+    handleNotify(radio: GattRadio, payload: Record<string, unknown>): void;
     /**
      * `radio:disconnected`: the link dropped without the owner asking for it.
      *
      * @param radio the radio that sent it
      * @param payload the message
      */
-    handleDisconnected(radio: Pick<GattRadio, 'id'>, payload: Record<string, unknown>): void;
+    handleDisconnected(radio: GattRadio, payload: Record<string, unknown>): void;
     private byConn;
     private getConn;
     private request;

@@ -31,12 +31,15 @@
 // proxy. The operations of one connection never overlap; one connect at a
 // time per radio. A radio that goes takes its connections with it.
 //
-// The receivers of other adapters get the same commands, see supplier-gatt.ts.
+// The receivers of other adapters (suppliers.ts) do the same as an app. Only the
+// way is another one: the commands are sent to their adapter as `gateway:gatt`,
+// and it sends `gateway:result`, `gateway:notify` and `gateway:disconnected`, all
+// with the `gatewayId` in place of the token.
 
 import { normalizeUuid } from './uuid';
 import type { AdapterTimers } from './timers';
 import type { RemoteRadio } from './radios';
-import { isSupplierId, type SupplierRadio } from './suppliers';
+import { type GatewayInfo, isSupplierId } from './suppliers';
 import type {
     GattCharacteristicInfo,
     GattCharPayload,
@@ -58,15 +61,15 @@ interface MinimalLogger {
 }
 
 /** Who carries out the commands: an app, or the receiver of another adapter. */
-export type GattRadio = RemoteRadio | SupplierRadio;
+export type GattRadio = RemoteRadio | GatewayInfo;
 
 /** What the radio GATT needs from the gateway. */
 export interface RadioGattHost {
     log: MinimalLogger;
     timers: AdapterTimers;
-    /** The registered radio, or the gateway of a supplier, of an id. */
+    /** The registered radio, or the receiver of another adapter that is online, of an id. */
     radio(id: string): GattRadio | undefined;
-    /** Send a command to the app of a radio, or have it carried out by a supplier (supplier-gatt.ts). */
+    /** Send a command to the app of a radio, or to the adapter of a receiver. */
     push(radio: GattRadio, data: Record<string, unknown>): void;
     /** Push a message to an instance (the owner of a connection). */
     send(instance: string, command: string, message: unknown): void;
@@ -519,7 +522,7 @@ export class RadioGatt {
      * @param radio the radio that sent it
      * @param payload the message
      */
-    public handleResult(radio: Pick<GattRadio, 'id'>, payload: Record<string, unknown>): boolean {
+    public handleResult(radio: GattRadio, payload: Record<string, unknown>): boolean {
         const req = Number(payload.req);
         const p = this.pending.get(req);
         if (!p || p.radio !== radio.id) {
@@ -541,7 +544,7 @@ export class RadioGatt {
      * @param radio the radio that sent it
      * @param payload the message
      */
-    public handleNotify(radio: Pick<GattRadio, 'id'>, payload: Record<string, unknown>): void {
+    public handleNotify(radio: GattRadio, payload: Record<string, unknown>): void {
         const c = this.byConn(radio.id, payload.conn);
         if (!c) {
             return;
@@ -564,7 +567,7 @@ export class RadioGatt {
      * @param radio the radio that sent it
      * @param payload the message
      */
-    public handleDisconnected(radio: Pick<GattRadio, 'id'>, payload: Record<string, unknown>): void {
+    public handleDisconnected(radio: GattRadio, payload: Record<string, unknown>): void {
         const c = this.byConn(radio.id, payload.conn);
         if (!c) {
             return;
@@ -688,9 +691,8 @@ export class RadioGatt {
 
 /** Why a radio cannot serve a connection that needs `gattWriteAndSubscribe`. */
 export function noWriteAndSubscribe(radioId: string): string {
-    return isSupplierId(radioId)
-        ? `Gateway ${radioId} cannot write and subscribe in one step`
-        : `Radio ${radioId} cannot write and subscribe in one step (its app is too old for Matter devices)`;
+    const why = isSupplierId(radioId) ? 'its adapter does not offer it' : 'its app is too old for Matter devices';
+    return `Radio ${radioId} cannot write and subscribe in one step (${why})`;
 }
 
 function hexOf(value: unknown): string {

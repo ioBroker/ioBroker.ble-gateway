@@ -186,56 +186,56 @@ sendTo('ble-gateway.0', 'gateway:advertisements', {
 
 ### GATT through a receiver of another adapter
 
-A receiver that can connect devices is announced by its adapter, about every
-30 s and whenever something changes (after 60 s without a message it is offline):
+A receiver that can connect devices works like a
+[remote radio](#gatt-through-a-remote-radio), with the same commands. Instead of
+a `hello` its adapter announces it, again whenever something changes and when
+the gateway was restarted (every 30 s is fine, it also counts as a message):
 
 ```js
 sendTo('ble-gateway.0', 'gateway:announce', {
-    protocol: 'ble-gateway/1',
-    gateways: [{                        // at most 100
-        gatewayId: 'proxy-og',
-        connect: true,
-        freeSlots: 2,                   // optional: how many more connections it can open now
-        slotLimit: 3                    // optional: how many it can have at the same time
-    }]
-}, res => console.log(res));
-// { ok: true, protocol: 'ble-gateway/1', epoch: 1717000000000 }
-// { error: '…', code: 'UNSUPPORTED_PROTOCOL' | 'INVALID_PAYLOAD' }
+    gatewayId: 'proxy-og',
+    gatt: true,                         // false: no longer connects devices
+    maxConnections: 3,                  // optional: 1–16, default 4
+    freeConnections: 2,                 // optional: how many more it can open now, if others use it as well
+    writeAndSubscribe: true             // optional: knows this operation
+}, res => console.log(res));            // { ok: true } | { error: '…', code: 'INVALID_PAYLOAD' }
 ```
 
-The commands of the [GATT proxy](#gatt-proxy) then run through it, with the same
-answers and pushes. `gattConnect` chooses it like a remote radio, see above, but
-it needs no approval. A receiver without a free slot is passed over.
-`radio: 'esphome.0:proxy-og'` names one.
+`gattConnect` chooses it like a remote radio, but it needs no approval, and
+without a free connection it is passed over. `radio: 'esphome.0:proxy-og'` names
+one.
 
-The gateway sends these commands to the instance that announced the receiver.
-Each has `gatewayId` and `address`, and is answered with `{ ok: true, … }` or
-`{ error: '…', code }`. Values are base64, UUIDs have 128 bit or the short form:
+```
+  ble-gateway.0 ── sendTo('esphome.0', 'gateway:gatt', { gatewayId, op, req, … }) ──▶ esphome.0
+  esphome.0 ── sendTo('ble-gateway.0', 'gateway:result', { gatewayId, req, ok: true, … }) ──▶
+      or { gatewayId, req, error }   ◀─ { ok: true } | { error, code: 'STALE' } (nothing waits for it any more)
+  esphome.0 ── sendTo('ble-gateway.0', 'gateway:notify', { gatewayId, conn, service, characteristic, data }) ──▶
+  esphome.0 ── sendTo('ble-gateway.0', 'gateway:disconnected', { gatewayId, conn, reason }) ──▶
+```
 
-| Command | Also has | Answer also has |
+The operations, for apps and adapters alike. All but `connect` have `conn`, all
+on a characteristic have `characteristic` and, if the subscriber gave it,
+`service`. UUIDs are short where possible (`fff1`), `data` is HEX:
+
+| `op` | Also has | The result also has |
 |---|---|---|
-| `gatt:connect` | `addressType` (`public` or `random`), `epoch` | `mtu` |
-| `gatt:getServices` | | `services: [{ uuid, handle, characteristics: [{ uuid, handle, properties, descriptors: [{ uuid, handle }] }] }]`, `properties` as bit mask of the Bluetooth specification |
-| `gatt:read` | `handle` | `data` |
-| `gatt:write` | `handle`, `data`, `withResponse` | |
-| `gatt:writeDescriptor` | `handle`, `data` | |
-| `gatt:subscribe` | `handle` | |
-| `gatt:disconnect` | | |
+| `connect` | `address`, `connectTimeoutMs`, `mtu?` | `conn` (your number of the connection), `mtu`, `characteristics: [{ serviceUuid, uuid, properties: ['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'] }]` |
+| `disconnect` | | |
+| `read` | | `data` |
+| `write` | `data`, `withoutResponse` | |
+| `subscribe` | `passive`: only listen, do not write the CCCD | |
+| `unsubscribe` | | |
+| `descriptors` | | `descriptors`: their UUIDs |
+| `readDescriptor` | `descriptor` | `data` |
+| `writeDescriptor` | `descriptor`, `data` | |
+| `writeAndSubscribe` | `data`, `withoutResponse`, `subscribeCharacteristic`, `subscribeService?` | |
 
-```js
-sendTo('ble-gateway.0', 'gateway:notification', { gatewayId, address, handle, data });
-// a connection ended without gatt:disconnect; error: optional number of the reason
-sendTo('ble-gateway.0', 'gateway:connectionState', { gatewayId, address, connected: false, error });
-```
-
-- `gatt:subscribe` only makes the adapter pass notifications on. The gateway
-  writes the CCCD of the device itself, with `gatt:writeDescriptor`.
-- `epoch` is when the gateway started. With a new value, the connections opened
-  before belong to nobody: close them. The same goes for when the gateway stops
-  (`system.adapter.ble-gateway.0.alive`).
-- Descriptors cannot be read this way and `gattWriteAndSubscribe` is not
-  possible; both fail with an error. The `mtu` asked for in `gattConnect` is not
-  passed on, the answer has the one the receiver negotiated.
+- A result has to come within 8 s, that of `connect` within `connectTimeoutMs`
+  plus 15 s, that of `disconnect` within 5 s. Who gets `STALE` to the result of a
+  `connect` drops the link.
+- `connect` has no address type: take the one of the advertisement you received.
+- When the gateway stops (`system.adapter.ble-gateway.0.alive`), close the
+  connections it opened.
 
 ## Message protocol (for adapter authors)
 
@@ -543,7 +543,7 @@ if (!status.paired && !status.bonded && userConfirmedPairing) {
    ### **WORK IN PROGRESS**
 -->
 ### **WORK IN PROGRESS**
-* (@SimonFischer04) GATT through the receivers of other adapters (e.g. ESPHome Bluetooth proxies): a receiver announced with `gateway:announce` connects devices for the gateway. `gattConnect` chooses it like a remote radio, or by name with `radio: '<instance>:<gatewayId>'`
+* (@SimonFischer04) GATT through the receivers of other adapters (e.g. ESPHome Bluetooth proxies): a receiver announced with `gateway:announce` connects devices for the gateway, with the same commands as a remote radio. `gattConnect` chooses it like one, or by name with `radio: '<instance>:<gatewayId>'`
 
 ### 0.6.0 (2026-12-29)
 * (@Voodoo2man) Added opt-in persistent BLE bonding for compatible clients on Linux, with automatic recovery after external Bluetooth activity and the existing in-process controller as the default. Preserved explicitly requested MTUs on late native connections.

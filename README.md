@@ -179,10 +179,63 @@ sendTo('ble-gateway.0', 'gateway:advertisements', {
   become `_` (`esphome_0_proxy-og`); a `gatewayId` with `_` or unusual dots gets
   a hash appended, so that `a.b` and `a_b` do not share an object. The channel's
   name is the full id. `getStatus` lists the receivers in `gateways`, with the
-  number of `advertisements` and `duplicates`.
+  number of `advertisements` and `duplicates`, what they announced and their
+  open `connections`.
 - A packet that several receivers hear is delivered once, see
   [below](#receiving-packets--blepacket-gateway--your-adapter).
-- These receivers do not connect devices (GATT) yet.
+
+### GATT through a receiver of another adapter
+
+A receiver that can connect devices works like a
+[remote radio](#gatt-through-a-remote-radio), with the same commands. Instead of
+a `hello` its adapter announces it, again whenever something changes and when
+the gateway was restarted (every 30 s is fine, it also counts as a message):
+
+```js
+sendTo('ble-gateway.0', 'gateway:announce', {
+    gatewayId: 'proxy-og',
+    gatt: true,                         // false: no longer connects devices
+    maxConnections: 3,                  // optional: 1–16, default 4
+    freeConnections: 2,                 // optional: how many more it can open now, if others use it as well
+    writeAndSubscribe: true             // optional: knows this operation
+}, res => console.log(res));            // { ok: true } | { error: '…', code: 'INVALID_PAYLOAD' }
+```
+
+`gattConnect` chooses it like a remote radio, but it needs no approval, and
+without a free connection it is passed over. `radio: 'esphome.0:proxy-og'` names
+one.
+
+```
+  ble-gateway.0 ── sendTo('esphome.0', 'gateway:gatt', { gatewayId, op, req, … }) ──▶ esphome.0
+  esphome.0 ── sendTo('ble-gateway.0', 'gateway:result', { gatewayId, req, ok: true, … }) ──▶
+      or { gatewayId, req, error }   ◀─ { ok: true } | { error, code: 'STALE' } (nothing waits for it any more)
+  esphome.0 ── sendTo('ble-gateway.0', 'gateway:notify', { gatewayId, conn, service, characteristic, data }) ──▶
+  esphome.0 ── sendTo('ble-gateway.0', 'gateway:disconnected', { gatewayId, conn, reason }) ──▶
+```
+
+The operations, for apps and adapters alike. All but `connect` have `conn`, all
+on a characteristic have `characteristic` and, if the subscriber gave it,
+`service`. UUIDs are short where possible (`fff1`), `data` is HEX:
+
+| `op` | Also has | The result also has |
+|---|---|---|
+| `connect` | `address`, `connectTimeoutMs`, `mtu?` | `conn` (your number of the connection), `mtu`, `characteristics: [{ serviceUuid, uuid, properties: ['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'] }]` |
+| `disconnect` | | |
+| `read` | | `data` |
+| `write` | `data`, `withoutResponse` | |
+| `subscribe` | `passive`: only listen, do not write the CCCD | |
+| `unsubscribe` | | |
+| `descriptors` | | `descriptors`: their UUIDs |
+| `readDescriptor` | `descriptor` | `data` |
+| `writeDescriptor` | `descriptor`, `data` | |
+| `writeAndSubscribe` | `data`, `withoutResponse`, `subscribeCharacteristic`, `subscribeService?` | |
+
+- A result has to come within 8 s, that of `connect` within `connectTimeoutMs`
+  plus 15 s, that of `disconnect` within 5 s. Who gets `STALE` to the result of a
+  `connect` drops the link.
+- `connect` has no address type: take the one of the advertisement you received.
+- When the gateway stops (`system.adapter.ble-gateway.0.alive`), close the
+  connections it opened.
 
 ## Message protocol (for adapter authors)
 
@@ -489,6 +542,9 @@ if (!status.paired && !status.bonded && userConfirmedPairing) {
    Placeholder for the next version (at the beginning of the line):
    ### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+* (@SimonFischer04) GATT through the receivers of other adapters (e.g. ESPHome Bluetooth proxies): a receiver announced with `gateway:announce` connects devices for the gateway, with the same commands as a remote radio. `gattConnect` chooses it like one, or by name with `radio: '<instance>:<gatewayId>'`
+
 ### 0.6.0 (2026-12-29)
 * (@Voodoo2man) Added opt-in persistent BLE bonding for compatible clients on Linux, with automatic recovery after external Bluetooth activity and the existing in-process controller as the default. Preserved explicitly requested MTUs on late native connections.
 * (@GermanBluefox) The adapter no longer restarts itself where few Bluetooth devices are around: a silent scan is restarted at growing intervals, and the adapter only if the controller refuses to scan or does not answer (#80)

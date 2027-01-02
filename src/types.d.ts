@@ -119,6 +119,22 @@ export type GatewayAdvertisementsAnswer =
     | { ok: true; accepted: number; rejected: number }
     | { error: string; code: 'INVALID_PAYLOAD' };
 
+/** Payload of `gateway:announce`: a receiver of another adapter that connects devices, or no longer does. */
+export interface GatewayAnnouncePayload {
+    /** As in `gateway:advertisements`. */
+    gatewayId: string;
+    gatt: boolean;
+    /** How many connections it holds at once (1 to 16, default 4). */
+    maxConnections?: number;
+    /** How many more it can open now, if others use it as well. */
+    freeConnections?: number;
+    /** It knows the operation `writeAndSubscribe`. */
+    writeAndSubscribe?: boolean;
+}
+
+/** Answer of `gateway:announce`. */
+export type GatewayAnnounceAnswer = { ok: true } | { error: string; code: 'INVALID_PAYLOAD' };
+
 // ---- GATT proxy -------------------------------------------------------------
 // Binary values travel as HEX strings, UUIDs in short/normalized form ("fff1").
 
@@ -154,9 +170,10 @@ export interface GattConnectPayload {
     mtu?: number;
     /**
      * Who connects: "local" (the gateway's own controller) or the id of a
-     * remote radio. Without it the gateway keeps to its own controller where
-     * that heard the device in the last 30 s, unless a radio heard it at least
-     * 10 dB louder, and takes the loudest radio where it did not.
+     * remote radio or of a receiver of another adapter ("esphome.0:proxy-og").
+     * Without it the gateway keeps to its own controller where that heard the
+     * device in the last 30 s, unless one of them heard it at least 10 dB
+     * louder, and takes the loudest one where it did not.
      */
     radio?: string;
     /**
@@ -177,7 +194,7 @@ export interface GattCharacteristicInfo {
 export interface GattConnectResult {
     connectionId: string;
     address: string;
-    /** Who connected: "local" or the id of a remote radio. */
+    /** Who connected, as in `BlePacket.radio`. */
     radio?: string;
     characteristics: GattCharacteristicInfo[];
     /**
@@ -265,7 +282,7 @@ export interface GattConnectionInfo {
     owner: string;
     address: string;
     since: number;
-    /** "local" or the id of a remote radio. */
+    /** Who holds it, as in `BlePacket.radio`. */
     radio?: string;
 }
 

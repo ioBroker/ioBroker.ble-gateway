@@ -1,8 +1,18 @@
-import { type InvalidPayload } from './radios';
+import { type GattOffer, type InvalidPayload } from './radios';
 import type { Advertisement } from './scanner';
-import type { GatewayAdvertisementsAnswer } from '../types';
+import type { GatewayAdvertisementsAnswer, GatewayAnnounceAnswer } from '../types';
 /** Advertisements of a supplier (supplier → gateway). */
 export declare const GATEWAY_ADVERTISEMENTS = "gateway:advertisements";
+/** What a gateway can do as a GATT client (supplier → gateway). */
+export declare const GATEWAY_ANNOUNCE = "gateway:announce";
+/** A GATT command (gateway → supplier). */
+export declare const GATEWAY_GATT = "gateway:gatt";
+/** The answer to a GATT command (supplier → gateway). */
+export declare const GATEWAY_RESULT = "gateway:result";
+/** A notification or indication (supplier → gateway). */
+export declare const GATEWAY_NOTIFY = "gateway:notify";
+/** A GATT link dropped (supplier → gateway). */
+export declare const GATEWAY_DISCONNECTED = "gateway:disconnected";
 /** A gateway that sent nothing for this long is offline. */
 export declare const SUPPLIER_TIMEOUT_MS = 60000;
 /** How often the gateways are checked for that. */
@@ -25,12 +35,25 @@ export interface SupplierDelivery {
     /** The gateway was offline or unknown before this message. */
     cameOnline: boolean;
 }
+/** What a `gateway:announce` led to. */
+export interface SupplierAnnouncement {
+    /** The answer for the supplier. */
+    response: GatewayAnnounceAnswer;
+    /** The full id of the gateway. Missing if the message was refused. */
+    id?: string;
+    /** The gateway was offline or unknown before this message. */
+    cameOnline: boolean;
+    /** The gateway did not connect devices before this message. */
+    newlyConnects: boolean;
+}
 /** A gateway as `getStatus` lists it. */
-export interface GatewayInfo {
+export interface GatewayInfo extends GattOffer {
     /** "<sender>:<gatewayId>", as in `BlePacket.radio`. */
     id: string;
     /** The instance that delivers the advertisements, e.g. "esphome.0". */
     sender: string;
+    /** Its id within that instance, e.g. "proxy-og". */
+    gatewayId: string;
     connected: boolean;
     /** When the last advertisement came. */
     lastAdvertisement?: number;
@@ -38,6 +61,8 @@ export interface GatewayInfo {
     advertisements: number;
     /** How many of them were skipped because another receiver delivered the same packet first. */
     duplicates: number;
+    /** How many more connections it can open now, if it says so: others may use it as well. */
+    freeConnections?: number;
 }
 /**
  * Whether a radio (see `BlePacket.radio`) is the gateway of a supplier.
@@ -66,6 +91,22 @@ export declare class SupplierRegistry {
      * @param now the current time
      */
     receive(sender: string, payload: unknown, now?: number): SupplierDelivery;
+    /**
+     * A `gateway:announce` message.
+     *
+     * @param sender the sending instance, e.g. "esphome.0"
+     * @param payload the message as received
+     * @param now the current time
+     */
+    announce(sender: string, payload: unknown, now?: number): SupplierAnnouncement;
+    /**
+     * The gateway a message about GATT is from, if it is online. The message is a sign of life.
+     *
+     * @param sender the sending instance, e.g. "esphome.0"
+     * @param gatewayId its id within that instance
+     * @param now the current time
+     */
+    senderOf(sender: string, gatewayId: unknown, now?: number): GatewayInfo | undefined;
     /** Counts a packet of a gateway that was skipped because another receiver delivered it first. */
     countDuplicate(id: string): void;
     /** Takes the gateways offline that sent nothing for too long, and returns them. */
@@ -74,6 +115,7 @@ export declare class SupplierRegistry {
     senderGone(sender: string): GatewayInfo[];
     /** The gateways as `getStatus` lists them. */
     info(): GatewayInfo[];
+    private heardFrom;
     private disconnect;
 }
 /**

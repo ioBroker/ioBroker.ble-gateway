@@ -17,6 +17,14 @@ export declare const LOCAL_RADIO = "local";
 export declare const RADIO_HEARTBEAT_MS = 60000;
 /** At most this many advertisements in one message. */
 export declare const MAX_RADIO_ITEMS = 500;
+/** What a radio, or a gateway of another adapter, can do as a GATT client. */
+export interface GattOffer {
+    /** It connects devices. */
+    gatt: boolean;
+    maxConnections: number;
+    /** It writes and subscribes in one operation. */
+    writeAndSubscribe: boolean;
+}
 /** What an app says about itself when it registers. */
 export interface RadioHello {
     /** Stable id of the device, 1 to 64 letters, digits, "_" or "-" (not "local"). */
@@ -41,7 +49,7 @@ export interface RadioHello {
     writeAndSubscribe?: boolean;
 }
 /** A registered radio. */
-export interface RemoteRadio {
+export interface RemoteRadio extends GattOffer {
     id: string;
     name: string;
     device: string;
@@ -56,13 +64,8 @@ export interface RemoteRadio {
     lastSeen: number;
     /** Advertisements received since the registration. */
     advertisements: number;
-    /** The radio offers GATT connections (it said so and sent a key). */
-    gatt: boolean;
     /** SHA-256 of its key, hex; empty without one. */
     keyHash: string;
-    maxConnections: number;
-    /** The app writes and subscribes in one operation. */
-    writeAndSubscribe: boolean;
 }
 /** A radio as `getStatus` lists it - without its token. */
 export interface RadioInfo {
@@ -101,6 +104,13 @@ export interface RadioError {
 }
 /** The web adapter instance of a message `from`, e.g. "system.adapter.web.0" → "web.0". */
 export declare function instanceOf(from: string | undefined): string;
+/**
+ * What a `hello` or a `gateway:announce` offers.
+ *
+ * @param h the message
+ * @param gatt whether the sender may connect devices at all
+ */
+export declare function parseGattOffer(h: Record<string, unknown>, gatt?: boolean): GattOffer;
 export declare class RadioRegistry {
     private readonly radios;
     get size(): number;

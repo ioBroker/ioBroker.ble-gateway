@@ -27,6 +27,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.RADIO_PREFERENCE_DB = exports.RADIO_HEARD_MS = exports.RadioRegistry = exports.MAX_RADIO_ITEMS = exports.RADIO_HEARTBEAT_MS = exports.LOCAL_RADIO = exports.DEFAULT_RADIO_CONNECTIONS = exports.RADIO_DISCONNECTED = exports.RADIO_NOTIFY = exports.RADIO_RESULT = exports.RADIO_ADVERTISEMENTS = exports.RADIO_MESSAGE_TYPE = void 0;
 exports.instanceOf = instanceOf;
+exports.parseGattOffer = parseGattOffer;
 exports.normalizeAddress = normalizeAddress;
 exports.decodeBase64 = decodeBase64;
 exports.parseRadioAdvertisements = parseRadioAdvertisements;
@@ -69,6 +70,20 @@ function instanceOf(from) {
     const s = String(from || '');
     return s.startsWith('system.adapter.') ? s.slice('system.adapter.'.length) : s;
 }
+/**
+ * What a `hello` or a `gateway:announce` offers.
+ *
+ * @param h the message
+ * @param gatt whether the sender may connect devices at all
+ */
+function parseGattOffer(h, gatt = h.gatt === true) {
+    const max = Number(h.maxConnections);
+    return {
+        gatt,
+        maxConnections: Number.isInteger(max) && max > 0 ? Math.min(max, 16) : exports.DEFAULT_RADIO_CONNECTIONS,
+        writeAndSubscribe: gatt && h.writeAndSubscribe === true,
+    };
+}
 class RadioRegistry {
     radios = new Map();
     get size() {
@@ -98,20 +113,15 @@ class RadioRegistry {
         const device = text(h.device, 128);
         const app = text(h.app, 64);
         const keyHash = typeof h.key === 'string' && RADIO_KEY_RE.test(h.key) ? hashKey(h.key) : '';
-        const gatt = h.gatt === true && !!keyHash;
-        const max = Number(h.maxConnections);
-        const maxConnections = Number.isInteger(max) && max > 0 ? Math.min(max, 16) : exports.DEFAULT_RADIO_CONNECTIONS;
-        const writeAndSubscribe = gatt && h.writeAndSubscribe === true;
+        const offer = parseGattOffer(h, h.gatt === true && !!keyHash);
         const existing = this.radios.get(id);
         if (existing && existing.clientId === clientId) {
             existing.lastSeen = now;
             existing.name = name;
             existing.device = device;
             existing.app = app;
-            existing.gatt = gatt;
             existing.keyHash = keyHash;
-            existing.maxConnections = maxConnections;
-            existing.writeAndSubscribe = writeAndSubscribe;
+            Object.assign(existing, offer);
             return { radio: existing, isNew: false };
         }
         const radio = {
@@ -125,10 +135,8 @@ class RadioRegistry {
             since: now,
             lastSeen: now,
             advertisements: 0,
-            gatt,
             keyHash,
-            maxConnections,
-            writeAndSubscribe,
+            ...offer,
         };
         this.radios.set(id, radio);
         return existing ? { radio, isNew: false, replaced: existing } : { radio, isNew: true };

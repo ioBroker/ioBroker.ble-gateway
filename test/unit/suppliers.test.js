@@ -90,6 +90,10 @@ describe('SupplierRegistry', () => {
             {
                 id: 'esphome.0:proxy-og',
                 sender: 'esphome.0',
+                gatewayId: 'proxy-og',
+                gatt: false,
+                maxConnections: 4,
+                writeAndSubscribe: false,
                 connected: true,
                 lastAdvertisement: 1000,
                 advertisements: 1,
